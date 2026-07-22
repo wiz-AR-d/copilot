@@ -1,7 +1,7 @@
 AI Sales Copilot - Master Product Roadmap & SDLC Tracker
 
 Current Phase:
-🟢 Phase 2 - System Architecture & Design Complete (Prototype fully operational, production design specifications completed)
+🟢 Phase 3 - UX Design & Call Checklist Complete (Sidebar HUD splits top playbook checklist milestones and bottom dynamic objection cards timeline, incorporating scroll-snap slot locks, 1s transition delays, and card header query badges)
 
 ---
 
@@ -95,16 +95,22 @@ Tasks:
 	• 🟢 Local Zero-Shot Small Talk Gatekeeper (nli-deberta-v3-small, 20ms, $0 cost) with comparative keywords bypass
 	• 🟢 Dynamic repSpeakerId Question Answer Detection (respecting dynamic Rep Speaker ID from frontend)
 	• 🟢 Real-Time Visual/Audio Cue Alerts (Web Audio chime & panel glow pulse)
+	• 🟢 Phase 1 Parallel Ingestion (Concurrent Vector search lookups, selective Tavily query routing)
+	• 🟢 Phase 2 Intelligent Timeline Scroll HUD (Visual card highlighting, scroll locks, and settings toggles)
+	• 🟢 Phase 2 Bullet checklists & automatic back-tracking scroll resume
+	• 🟢 Phase 2 Dynamic 1-2 Word Bullet Tagging (On-the-fly category generation by LLM 2 & UI pills)
 
 Phase 3 - UX Design
 Goal: Design final production user experience.
-Status: 🟡 In Progress (Prototype HUD UI and level meter completed)
+Status: 🟢 Completed
 Tasks:
-	• 🟢 Sidebar layout (Timeline layout implemented in prototype)
-	• 🟢 Suggestion cards (Bullet-card parsing and check-off implemented)
+	• 🟢 Sidebar layout (Split timeline layout: Call Checklist on top, Dynamic Objection Cues on bottom)
+	• 🟢 Suggestion cards (Proportional flex heights, dynamic auto-scaling font size, direct Response block)
 	• 🟢 Alert UI (electronic chime sound and glowing CSS pulse implemented)
-	• 🟡 Production Sidebar wireframes
-	• 🟡 User testing & Rep feedback sessions
+	• 🟢 Search intent headers (Card X index alongside combined searchQuery intent text)
+	• 🟢 Clean completion aesthetics (Emerald green highlight coloring without dimming or text strikeouts)
+	• 🟢 Automated transitions (1-second delayed transition locks to prevent layout shifts while speaking)
+	• 🟢 Debounced scroll-snap alignment locks (Automatic card slot locking 1 second after scroll inactivity)
 
 Phase 4 - Engineering Planning
 Goal: Prepare implementation of scale architecture.

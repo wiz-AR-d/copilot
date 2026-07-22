@@ -170,14 +170,17 @@ You MUST respond with a valid JSON object strictly adhering to this compressed f
       "entity": "EXTRACTED_ENTITY_OR_NULL"
     }
   ],
-  "suggested_search_query": "CONCISE_KEYWORDS_FOR_WEB_AND_RAG_SEARCH_OR_NULL"
+  "suggested_search_queries": [
+    "CONCISE_KEYWORDS_FOR_SUB_TOPIC_1",
+    "CONCISE_KEYWORDS_FOR_SUB_TOPIC_2"
+  ]
 }
 
 Ensure:
 1. Short output generation. Keep intents array to only active categories.
 2. Return ONLY JSON. Do not include markdown formatting or explanation outside JSON.
 3. For the "entity" field, extract the specific subject name from the text (e.g., if category is COMPETITOR, extract the specific name of the competitor mentioned, even if not listed in the examples. If no specific entity name is mentioned, return null).
-4. For the "suggested_search_query" field, if the intents list has valid categories (not NONE), formulate a highly concise search query (3-6 keywords) designed to find the answer to the customer's specific question or objection. Resolve any pronouns (like "it", "they") to their context (e.g. if customer says "is it UGC approved", make query "Newton School B.Tech UGC approval"). If no search is needed or category is NONE, return null.`;
+4. For the "suggested_search_queries" field, if the intents list has valid categories (not NONE), formulate an array of highly concise search queries (3-6 keywords each). Split any compound questions/objections into separate search queries in the array so that each sub-topic is searched independently. Resolve all pronouns (like "it", "they") to their context (e.g. if the customer asks "is it UGC approved, and what are the fees?", make queries ["Newton School B.Tech UGC approval", "Newton School B.Tech fees"]). If no search is needed or category is NONE, return an empty array.`;
   }
 
   // Formats conversation history sliding window for context resolution
@@ -267,7 +270,7 @@ Ensure:
 
     // 2. COGNITIVE ROUTER (Groq Llama 3.1 8B)
     let llmIntents = [];
-    let suggestedSearchQuery = null;
+    let suggestedSearchQueries = [];
     const promptContext = this.formatContext(history, utterance, repSpeakerId);
 
     if (this.groqApiKey && this.groqApiKey !== "placeholder") {
@@ -275,7 +278,7 @@ Ensure:
         console.log(`[EventDetector] Routing classification query to Groq (Llama 3.1 8B)...`);
         const result = await this.queryGroq(promptContext);
         llmIntents = result.intents || [];
-        suggestedSearchQuery = result.suggested_search_query || null;
+        suggestedSearchQueries = result.suggested_search_queries || [];
       } catch (err) {
         console.error(`[EventDetector] Groq classification failed:`, err.message);
       }
@@ -288,7 +291,7 @@ Ensure:
     const finalizedEvent = { 
       ...makeEvent(finalizedIntents), 
       source: 'cognitive', 
-      suggested_search_query: suggestedSearchQuery 
+      suggested_search_queries: suggestedSearchQueries 
     };
 
     this.emit('event', { ...finalizedEvent, isReflex: false });
@@ -378,7 +381,7 @@ Ensure:
       const parsed = JSON.parse(cleanJson);
       
       let intents = [];
-      let suggested_search_query = null;
+      let suggested_search_queries = [];
       
       if (parsed && Array.isArray(parsed.intents)) {
         intents = parsed.intents.map(item => ({
@@ -388,14 +391,20 @@ Ensure:
         }));
       }
       
-      if (parsed && parsed.suggested_search_query) {
-        suggested_search_query = String(parsed.suggested_search_query);
+      if (parsed && Array.isArray(parsed.suggested_search_queries)) {
+        suggested_search_queries = parsed.suggested_search_queries.map(q => String(q));
+      } else if (parsed && parsed.suggested_search_query) {
+        suggested_search_queries = [String(parsed.suggested_search_query)];
+      } else if (parsed && parsed.suggested_search_queries) {
+        suggested_search_queries = typeof parsed.suggested_search_queries === 'string'
+          ? [parsed.suggested_search_queries]
+          : [];
       }
       
-      return { intents, suggested_search_query };
+      return { intents, suggested_search_queries };
     } catch (e) {
       console.error(`[EventDetector] Failed to parse JSON content: "${jsonString}"`, e.message);
     }
-    return { intents: [], suggested_search_query: null };
+    return { intents: [], suggested_search_queries: [] };
   }
 }

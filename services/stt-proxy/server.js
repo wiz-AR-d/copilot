@@ -8,7 +8,7 @@ import { fileURLToPath } from "url";
 import { TranscriptAggregator } from "../transcript-aggregator/Aggregator.js";
 import { EventDetector, CATEGORY_MAP, CORE_SALES_KEYWORDS } from "../event-detector/detector.js";
 import { pipeline } from "@xenova/transformers";
-import { queryRAG, calculateRelevance } from "./rag.js";
+import { queryRAG, calculateRelevance, cosineSimilarity, getEmbedding } from "./rag.js";
 
 // Load environment variables
 dotenv.config();
@@ -142,6 +142,41 @@ function getReflexSuggestion(intents, playbook) {
   return suggestions.join("\nTHEN\n");
 }
 
+// Parser function on server to extract bullets
+function parseBullets(text) {
+  if (!text) return [];
+  const lines = text
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => {
+      const upper = line.toUpperCase();
+      return upper !== '' && upper !== 'THEN';
+    })
+    .map(line => {
+      // Remove leading bullets
+      let cleaned = line.replace(/^[\s*•\-]+/, '').trim();
+      cleaned = cleaned.replace(/^\d+\.\s*/, '').trim();
+      return cleaned;
+    })
+    .filter(line => line !== '');
+    
+  return lines.map(step => {
+    let directionText = step;
+    let singlePhrase = null;
+    const singlePhraseMatch = step.match(/^(.*?)\s*\(Say:\s*["']?(.*?)["']?\)$/i) || step.match(/^(.*?)\s*Say:\s*["']?(.*?)["']?$/i);
+    if (singlePhraseMatch) {
+      directionText = singlePhraseMatch[1].trim();
+      singlePhrase = singlePhraseMatch[2].replace(/^["']|["']$/g, '').trim();
+    } else {
+      singlePhrase = step.trim();
+    }
+    return {
+      directionText,
+      singlePhrase
+    };
+  });
+}
+
 // Pre-load local Speech Emotion Recognition model
 console.log("Loading local Speech Emotion Recognition model (onnx-community/wav2vec2-base-Speech_Emotion_Recognition-ONNX)...");
 const audioClassifier = await pipeline("audio-classification", "onnx-community/wav2vec2-base-Speech_Emotion_Recognition-ONNX", {
@@ -183,6 +218,7 @@ wss.on("connection", async (ws, req) => {
 
   // Session State
   let conversationHistory = []; // Array of { role: "Rep" | "Customer", text: string }
+  let recentSessionCards = []; // History of suggestions cards generated in this session
   let repSpeakerId = null; // We don't know who the rep is until frontend tells us
 
   // Raw Audio samples buffers for speech emotion recognition
@@ -360,79 +396,162 @@ wss.on("connection", async (ws, req) => {
 
         let combinedFacts = "";
         
-        // Resolve search query (use the LLM 1 generated query or fall back to raw utterance)
-        const searchQuery = detectResult.suggested_search_query || utt.text;
-        console.log(`[RAG] Querying vector store using: "${searchQuery}"`);
-        const ragResults = await queryRAG(searchQuery, playbook, 3);
-        let mappedFacts = "";
-        if (ragResults && ragResults.length > 0) {
-          console.log(`[RAG] Found ${ragResults.length} matching document chunks.`);
-          mappedFacts = ragResults.map(r => `• ${r.text}`).join("\n");
-        } else {
-          console.log(`[RAG] No matching document chunks found in database.`);
+        // Decompose search queries from LLM 1 or fall back to raw utterance
+        const searchQueries = (detectResult.suggested_search_queries && detectResult.suggested_search_queries.length > 0)
+          ? detectResult.suggested_search_queries
+          : [utt.text];
+
+        // Perform Combinatorial Bullet Coverage check against last 5 cards in history
+        let matchingHistoryCard = null;
+        const candidateCards = recentSessionCards.slice(-5);
+        
+        for (const card of candidateCards) {
+          let allSubQueriesCovered = true;
+          
+          for (const query of searchQueries) {
+            let maxSimilarityForQuery = 0;
+            
+            // Build candidate embeddings list
+            const candidateEmbeddings = [
+              card.categoryEmbed,
+              ...card.bullets.map(b => b.dirEmbed),
+              ...card.bullets.map(b => b.phraseEmbed).filter(Boolean)
+            ];
+            
+            const queryEmbedding = await getEmbedding(query);
+            for (const textEmbed of candidateEmbeddings) {
+              const sim = cosineSimilarity(queryEmbedding, textEmbed);
+              if (sim > maxSimilarityForQuery) {
+                maxSimilarityForQuery = sim;
+              }
+            }
+            
+            if (maxSimilarityForQuery < 0.88) {
+              allSubQueriesCovered = false;
+              break;
+            }
+          }
+          
+          if (allSubQueriesCovered && searchQueries.length > 0) {
+            matchingHistoryCard = card;
+            break;
+          }
         }
 
-        if (customGuidelinesText) {
-          mappedFacts += customGuidelinesText;
+        if (matchingHistoryCard) {
+          console.log(`[RAG] Scroll-Back Match Found: All sub-queries covered by Card ${matchingHistoryCard.id}. Bypassing generation.`);
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({
+              type: "focus_card",
+              data: { cardId: matchingHistoryCard.id }
+            }));
+          }
+          return;
         }
 
-        // Step B: Query Tavily Web Search if RAG matches + custom guidelines are weak
-        let searchSnippet = "";
-        const hasConfidentRag = (ragResults && ragResults.length > 0 && ragResults.some(r => r.score >= 0.60)) || !!customGuidelinesText;
-        const allowsWebSearch = detectResult.intents.some(intent => categoriesConfig[intent.cat]?.type === "public");
-        let needsTavily = allowsWebSearch && !hasConfidentRag;
-        let unknownEntity = null;
+        console.log(`[RAG] Executing concurrent lookups for sub-topics:`, searchQueries);
 
+        const lookupPromises = searchQueries.map(async (query) => {
+          // 1. Run local RAG query
+          const localResults = await queryRAG(query, playbook, 2);
+          
+          // Determine if this specific sub-query has a confident local hit
+          const hasConfidentLocal = localResults && localResults.length > 0 && localResults.some(r => r.score >= 0.60);
+          
+          // Determine if this query matches a public category requiring web search
+          const isPublicQuery = detectResult.intents.some(intent => {
+            const isCatMatch = query.toLowerCase().includes(intent.cat.toLowerCase()) ||
+                               (intent.entity && query.toLowerCase().includes(intent.entity.toLowerCase()));
+            return isCatMatch && categoriesConfig[intent.cat]?.type === "public";
+          });
+
+          // Check if it's an unknown competitor entity to force web search
+          let forceTavily = false;
           for (const intent of detectResult.intents) {
             if (intent.entity) {
               const entityName = intent.entity.toLowerCase();
-              const isKnownEntity = entityName.includes("salesforce") ||
-                entityName.includes("hubspot") ||
-                entityName.includes("zoho") ||
-                entityName.includes("masai") ||
-                entityName.includes("scaler") ||
-                entityName.includes("simplilearn") ||
-                entityName.includes("intellipaat") ||
-                entityName.includes("rishihood") ||
-                entityName.includes("newton school");
-              if (!isKnownEntity) {
-                needsTavily = true;
-                unknownEntity = intent.entity;
-                break;
-              }
-            }
-          }
-
-          if (needsTavily) {
-            const query = searchQuery;
-            console.log(`[RAG] Triggering Tavily Search Fallback with query: "${query}"`);
-            const rawSearchResults = await fetchTavilySearch(query);
-
-            if (rawSearchResults && rawSearchResults.length > 0) {
-              let alignedSnippets = [];
-              for (const result of rawSearchResults) {
-                const relevanceScore = await calculateRelevance(result.content, query);
-                console.log(`[RAG] Tavily snippet similarity check: score = ${relevanceScore.toFixed(2)} for "${result.content.substring(0, 60)}..."`);
-                if (relevanceScore >= 0.35) {
-                  alignedSnippets.push(result);
-                } else {
-                  console.log(`[RAG] Discarding Tavily snippet because score ${relevanceScore.toFixed(2)} is below threshold 0.35`);
+              if (query.toLowerCase().includes(entityName)) {
+                const isKnown = entityName.includes("salesforce") ||
+                                entityName.includes("hubspot") ||
+                                entityName.includes("zoho") ||
+                                entityName.includes("masai") ||
+                                entityName.includes("scaler") ||
+                                entityName.includes("simplilearn") ||
+                                entityName.includes("intellipaat") ||
+                                entityName.includes("rishihood") ||
+                                entityName.includes("newton school");
+                if (!isKnown) {
+                  forceTavily = true;
+                  break;
                 }
               }
-
-              if (alignedSnippets.length > 0) {
-                const snippetsText = alignedSnippets.map(r => `Source: ${r.title} (${r.url})\nContent: ${r.content}`).join("\n\n");
-                searchSnippet += `\n\n[Real-time Web Search Results]:\n${snippetsText}`;
-              } else {
-                console.log(`[RAG] All fetched snippets discarded due to low relevance.`);
-              }
             }
           }
 
-          combinedFacts = `${mappedFacts}${searchSnippet}`;
-          if (!combinedFacts.trim()) {
-            combinedFacts = "No specific guidelines or policies found. Provide helpful, polite sales assistance based on general customer objection handling.";
+          let webResultsText = "";
+          const needsTavily = (isPublicQuery && !hasConfidentLocal) || forceTavily;
+
+          if (needsTavily) {
+            console.log(`[RAG] Sub-query "${query}" triggered Tavily web search...`);
+            try {
+              const rawWebResults = await fetchTavilySearch(query);
+              if (rawWebResults && rawWebResults.length > 0) {
+                const aligned = [];
+                for (const res of rawWebResults) {
+                  const relevanceScore = await calculateRelevance(res.content, query);
+                  console.log(`[RAG] Tavily relevance score = ${relevanceScore.toFixed(2)} for "${res.content.substring(0, 60)}..."`);
+                  if (relevanceScore >= 0.35) {
+                    aligned.push(res);
+                  }
+                }
+                if (aligned.length > 0) {
+                  webResultsText = aligned.map(r => `Source: ${r.title} (${r.url})\nContent: ${r.content}`).join("\n\n");
+                }
+              }
+            } catch (webErr) {
+              console.error(`[RAG] Tavily search failed for "${query}":`, webErr.message);
+            }
           }
+
+          return {
+            local: localResults || [],
+            web: webResultsText
+          };
+        });
+
+        // Run all search operations concurrently
+        const allLookupResults = await Promise.all(lookupPromises);
+
+        // Flatten and deduplicate local RAG facts
+        const seenTexts = new Set();
+        const uniqueLocalFacts = [];
+        let combinedWebSnippet = "";
+
+        for (const res of allLookupResults) {
+          for (const fact of res.local) {
+            if (!seenTexts.has(fact.text)) {
+              seenTexts.add(fact.text);
+              uniqueLocalFacts.push(fact.text);
+            }
+          }
+          if (res.web) {
+            combinedWebSnippet += (combinedWebSnippet ? "\n\n" : "") + res.web;
+          }
+        }
+
+        let mappedFacts = uniqueLocalFacts.map(text => `• ${text}`).join("\n");
+        
+        if (customGuidelinesText) {
+          mappedFacts += (mappedFacts ? "\n" : "") + customGuidelinesText;
+        }
+
+        combinedFacts = mappedFacts;
+        if (combinedWebSnippet) {
+          combinedFacts += (combinedFacts ? "\n\n" : "") + `[Real-time Web Search Results]:\n${combinedWebSnippet}`;
+        }
+
+        if (!combinedFacts.trim()) {
+          combinedFacts = "No specific guidelines or policies found. Provide helpful, polite sales assistance based on general customer objection handling.";
         }
 
         // Tailor fullPrompt instructions depending on speaker role
@@ -446,8 +565,19 @@ FACTUAL SALES MANUAL CUES:
 ${combinedFacts}
 
 YOUR STRICT OUTPUT RULES:
-1. Your advice or output must be formatted in the form of bullet points.
-2. Keep the advice/cue and its suggested phrasing extremely concise. Do not include any markdown headers.
+1. Format your response as exactly 1 to 6 short bulleted data facts (maximum of 6 bullets) at the top, and EXACTLY ONE parenthesized quote block at the bottom:
+   Format:
+   * [Topic Tag] Bullet fact 1 (5-8 words max)
+   * [Topic Tag] Bullet fact 2 (5-8 words max)
+   (Say: "One natural conversational sentence answering the objection.")
+   
+   Example:
+   * [UGC Degree] Rishihood University Accreditation
+   * [Fees Structure] Program cost is 2.25L
+   (Say: "Our program is fully UGC-accredited via Rishihood University and costs 2.25L, with scholarships available.")
+2. Keep the bulleted facts and the spoken phrase extremely concise (spoken phrase must be 15-20 words max).
+3. Do NOT repeat or copy the bullet/fact text word-for-word inside the (Say: "...") parentheses.
+4. Do not output any markdown headers, intros, or general text outside this structure.
 
 3. CATEGORY-SPECIFIC RETRIEVAL & GROUNDING RULES:
    - For INTERNAL policy categories (FEES, PLACEMENT, DEGREE, BUY_SIGNAL): 
@@ -499,12 +629,47 @@ ${roleInstruction}`;
         console.log(`[AI Response]:\n${advice}`);
 
         if (advice && ws.readyState === ws.OPEN) {
+          const cardId = `card-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+          
+          // Parse steps and compute embeddings for caching
+          const parsedBullets = parseBullets(advice);
+          const bulletsWithEmbeddings = [];
+          
+          for (const b of parsedBullets) {
+            const dirEmbed = await getEmbedding(b.directionText);
+            const phraseEmbed = b.singlePhrase ? await getEmbedding(b.singlePhrase) : null;
+            bulletsWithEmbeddings.push({
+              ...b,
+              dirEmbed,
+              phraseEmbed
+            });
+          }
+          
+          const categoryEmbed = await getEmbedding(activeIntentCategories);
+          
+          const cardObj = {
+            id: cardId,
+            category: activeIntentCategories,
+            categoryEmbed,
+            directionText: advice,
+            bullets: bulletsWithEmbeddings,
+            searchQueries: searchQueries,
+            timestamp: Date.now()
+          };
+          
+          recentSessionCards.push(cardObj);
+          if (recentSessionCards.length > 10) {
+            recentSessionCards.shift();
+          }
+
           ws.send(JSON.stringify({
             type: "ai_suggestion",
             data: {
+              id: cardId,
               text: advice,
-              timestamp: Date.now(),
-              category: activeIntentCategories
+              timestamp: cardObj.timestamp,
+              category: activeIntentCategories,
+              searchQueries: searchQueries
             }
           }));
         }

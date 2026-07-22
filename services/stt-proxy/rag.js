@@ -70,7 +70,7 @@ if (qdrantUrl && qdrantUrl !== "placeholder") {
 }
 
 // Math helper for Cosine Similarity (used in mock mode)
-function cosineSimilarity(vecA, vecB) {
+export function cosineSimilarity(vecA, vecB) {
   if (!vecA || !vecB || vecA.length !== vecB.length) return 0;
   let dotProduct = 0;
   let normA = 0;
@@ -93,7 +93,7 @@ function generateUUID() {
 }
 
 // Helper to compute text embedding
-async function getEmbedding(text) {
+export async function getEmbedding(text) {
   const output = await embedder(text, { pooling: 'mean', normalize: true });
   return Array.from(output.data);
 }

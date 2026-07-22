@@ -760,8 +760,6 @@ body {
 
 /* Right Side: Cluely Sales Copilot HUD Panel */
 .copilot-hud-panel {
-  background-color: var(--bg-secondary);
-  border-left: 1px solid var(--border-light);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1392,84 +1390,46 @@ body {
 .suggestions-timeline-container {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 4px;
   width: 100%;
   position: relative;
-  padding: 10px 0 30px 0;
-  margin-top: 10px;
-  perspective: 1000px;
+  padding: 0;
+  margin: 0;
+  flex: 1;
+  min-height: 0;
 }
 
 .timeline-cue-item {
   position: relative;
-  transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: all 0.3s ease;
   display: flex;
   flex-direction: column;
-  padding: 18px;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: #ffffff !important;
+  border: 1px solid #e2e8f0;
   border-radius: 12px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
   animation: fadeIn 0.4s ease-out;
+  min-height: 0;
+  box-sizing: border-box;
 }
 
-/* Slot 1: Current Card (Large, glowing, active focus) */
-.timeline-cue-item.card-current {
-  opacity: 1;
-  transform: scale(1);
-  border: 1px solid rgba(168, 85, 247, 0.4);
-  box-shadow: 0 0 15px rgba(168, 85, 247, 0.2);
-  animation: alertPulse 1.5s infinite alternate ease-in-out;
-}
-
-/* Slot 2: Previous Card (Dimmed, blurred, scaled down) */
-.timeline-cue-item.card-previous {
-  opacity: 0.4;
-  transform: scale(0.95);
-  pointer-events: none;
-  filter: blur(0.5px);
-  background: rgba(255, 255, 255, 0.01);
-}
-
-/* Exit Slot: Card Exiting (Slides out downwards and fades) */
-.timeline-cue-item.card-exiting {
-  animation: slideOutDown 0.4s cubic-bezier(0.4, 0, 0.2, 1) forwards;
-  pointer-events: none;
+/* Slot 1: Current Card (glow border) */
+.timeline-cue-item.focused {
+  border: 2px solid #7c3aed !important;
+  box-shadow: 0 4px 16px rgba(124, 58, 237, 0.18) !important;
 }
 
 .timeline-cue-item.completed {
-  border-color: var(--accent-emerald) !important;
+  border-color: #10b981 !important;
   box-shadow: 0 0 12px rgba(16, 185, 129, 0.25) !important;
   animation: none !important;
-}
-
-@keyframes slideOutDown {
-  0% {
-    transform: translateY(0) scale(0.95);
-    opacity: 0.4;
-  }
-  100% {
-    transform: translateY(40px) scale(0.9);
-    opacity: 0;
-  }
-}
-
-@keyframes alertPulse {
-  0% {
-    border-color: rgba(168, 85, 247, 0.35);
-    box-shadow: 0 0 10px rgba(168, 85, 247, 0.15);
-  }
-  100% {
-    border-color: rgba(168, 85, 247, 0.7);
-    box-shadow: 0 0 20px rgba(168, 85, 247, 0.4);
-  }
 }
 
 .timeline-cue-content {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  text-align: left;
+  height: 100%;
+  justify-content: space-between;
   flex: 1;
 }
 
@@ -1494,23 +1454,320 @@ body {
   font-family: var(--font-header);
 }
 
-.timeline-cue-phrase {
-  background: rgba(168, 85, 247, 0.04);
-  border-left: 3px solid var(--accent-purple);
-  padding: 10px 14px;
-  border-radius: 6px;
-  font-style: italic;
-  color: rgba(255, 255, 255, 0.85);
-  font-size: 13px;
-  line-height: 1.5;
-  margin-top: 4px;
-  transition: all 0.3s ease;
+/* Playbook/Call Checklist HUD Panel */
+.hud-checklist-container {
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 10px 12px;
+  box-sizing: border-box;
+  height: 180px;
+  max-height: 180px;
+  flex-shrink: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03);
 }
 
-.timeline-cue-item.completed .timeline-cue-phrase {
-  border-left-color: var(--accent-emerald);
-  background: rgba(16, 185, 129, 0.02);
-  color: rgba(255, 255, 255, 0.5);
+.checklist-header {
+  border-bottom: 1px solid #f1f5f9;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+}
+
+.checklist-title {
+  font-size: 12px;
+  font-weight: bold;
+  color: #0f172a;
+  font-family: var(--font-header);
+}
+
+.playbook-badge {
+  font-size: 9px;
+  font-weight: bold;
+  background: rgba(124, 58, 237, 0.1);
+  color: #7c3aed;
+  padding: 1px 6px;
+  border-radius: 10px;
+  border: 1px solid rgba(124, 58, 237, 0.25);
+  text-transform: uppercase;
+}
+
+.checklist-progress-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.checklist-progress-bar {
+  flex: 1;
+  height: 5px;
+  background: #e2e8f0;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.checklist-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #10b981, #34d399);
+  transition: width 0.4s ease;
+}
+
+.checklist-progress-text {
+  font-size: 9.5px;
+  color: #64748b;
+  min-width: 95px;
+  text-align: right;
+}
+
+.checklist-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.checklist-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 4px;
+  transition: background 0.2s ease;
+}
+
+.checklist-item:hover {
+  background: #f8fafc;
+}
+
+.checklist-checkbox {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+  background: #ffffff;
+  transition: all 0.2s ease;
+  flex-shrink: 0;
+}
+
+.checklist-item.completed .checklist-checkbox {
+  background: #059669;
+  border-color: #059669;
+}
+
+.checkmark-icon {
+  color: #fff;
+  font-size: 9px;
+  font-weight: bold;
+  line-height: 1;
+}
+
+.checklist-item-details {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+}
+
+.checklist-item-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+  transition: color 0.2s ease;
+}
+
+.checklist-item.completed .checklist-item-title {
+  color: #059669;
+}
+
+.checklist-item-desc {
+  font-size: 9.5px;
+  color: #64748b;
+}
+
+/* Slot 1: Current Card (glow border) */
+.theme-light .timeline-cue-item.focused,
+.theme-light .timeline-cue-item.card-current {
+  border: 2px solid #7c3aed !important;
+  box-shadow: 0 4px 16px rgba(124, 58, 237, 0.18) !important;
+}
+
+/* Slot 2: Previous Card */
+.theme-light .timeline-cue-item.card-previous {
+  opacity: 1;
+  transform: scale(1);
+  filter: none;
+}
+
+/* Exit Slot: Card Exiting */
+.theme-light .timeline-cue-item.card-exiting {
+  opacity: 1;
+  transform: scale(1);
+  filter: none;
+}
+
+.theme-light .timeline-cue-item.completed {
+  border-color: #059669 !important;
+  background: rgba(5, 150, 105, 0.03) !important;
+  box-shadow: 0 2px 10px rgba(5, 150, 105, 0.1) !important;
+  animation: none !important;
+}
+
+/* ==========================================================================
+   DEDICATED BESPOKE DARK MODE DESIGN SYSTEM (.theme-dark)
+   ========================================================================== */
+
+body.theme-dark, html.theme-dark, body:has(.theme-dark), html:has(.theme-dark) {
+  background-color: #09090b !important;
+}
+
+body.theme-light, html.theme-light {
+  background-color: #f8fafc !important;
+}
+
+.theme-dark {
+  background-color: #09090b !important;
+  color: #f8fafc !important;
+}
+
+.theme-dark .copilot-hud-panel {
+  background-color: #09090b !important;
+  border-left-color: #27272a !important;
+}
+
+.theme-dark .hud-suggestions-scroll {
+  background: #09090b !important;
+}
+
+.theme-dark .suggestions-timeline-container {
+  background: transparent !important;
+}
+
+.theme-dark .hud-background-canvas {
+  background: #09090b !important;
+  color: #f8fafc !important;
+}
+
+.theme-dark .extension-header {
+  background: #141418 !important;
+  border-bottom: 1px solid #27272a !important;
+}
+
+.theme-dark .brand-logo {
+  color: #f8fafc !important;
+}
+
+.theme-dark .hud-checklist-container {
+  background: #18181f !important;
+  border: 1px solid #2d2d35 !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4) !important;
+}
+
+.theme-dark .checklist-header {
+  border-bottom: 1px solid #27272a !important;
+}
+
+.theme-dark .checklist-title {
+  color: #f8fafc !important;
+}
+
+.theme-dark .checklist-progress-bar {
+  background: #27272a !important;
+}
+
+.theme-dark .checklist-progress-text {
+  color: #a1a1aa !important;
+}
+
+.theme-dark .checklist-item {
+  border-bottom: 1px solid #27272a !important;
+}
+
+.theme-dark .checklist-item-title {
+  color: #f1f5f9 !important;
+}
+
+.theme-dark .checklist-item.completed .checklist-item-title {
+  color: #10b981 !important;
+}
+
+.theme-dark .checklist-item-desc {
+  color: #94a3b8 !important;
+}
+
+.theme-dark .checklist-checkbox {
+  border: 1.5px solid #52525b !important;
+  background: #18181f !important;
+}
+
+.theme-dark .checklist-item.completed .checklist-checkbox {
+  background: #059669 !important;
+  border-color: #059669 !important;
+}
+
+/* Dedicated Dark Mode Cue Cards */
+.theme-dark .timeline-cue-item {
+  background: #181824 !important;
+  border: 1px solid #333342 !important;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.6) !important;
+}
+
+.theme-dark .timeline-cue-item.focused {
+  background: #1e1b2e !important;
+  border: 2px solid #a855f7 !important;
+  box-shadow: 0 0 25px rgba(168, 85, 247, 0.4) !important;
+}
+
+.theme-dark .timeline-cue-item.completed {
+  background: #12241d !important;
+  border: 2px solid #10b981 !important;
+  box-shadow: 0 0 20px rgba(16, 185, 129, 0.3) !important;
+}
+
+.theme-dark .timeline-cue-number {
+  color: #c084fc !important;
+}
+
+.theme-dark .timeline-cue-query-badge {
+  color: #a7f3d0 !important;
+}
+
+.theme-dark .timeline-cue-instruction {
+  color: #f1f5f9 !important;
+}
+
+.theme-dark .bullet-item.completed .timeline-cue-instruction {
+  color: #34d399 !important;
+}
+
+.theme-dark .bullet-tag-badge {
+  background: #2e1065 !important;
+  color: #c084fc !important;
+  border: 1px solid #5b21b6 !important;
+}
+
+.theme-dark .card-exact-response-speech {
+  background: #1e1b4b !important;
+  border-left: 3px solid #a855f7 !important;
+}
+
+.theme-dark .speech-quote-text {
+  color: #e9d5ff !important;
+}
+
+.theme-dark .transcript-scroll-area {
+  background: #09090b !important;
+}
+
+.theme-dark .utterance-card-row {
+  color: #f8fafc !important;
 }
 
 

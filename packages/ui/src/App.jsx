@@ -1,9 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { pipeline, env } from '@xenova/transformers';
+import { supabase } from './supabase';
 import './App.css';
 
 // Disable loading local models since we are fetching from huggingface
 env.allowLocalModels = false;
+env.backends.onnx.wasm.proxy = false;
+env.backends.onnx.wasm.numThreads = 1;
 
 // Helper to load from localStorage
 const loadState = (key, defaultValue) => {
@@ -16,6 +19,46 @@ const loadState = (key, defaultValue) => {
     console.warn("Failed to load state from localStorage:", e);
   }
   return defaultValue;
+};
+
+// Helper to save to localStorage
+const saveState = (key, value) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (e) {
+    console.warn("Failed to save state to localStorage:", e);
+  }
+};
+
+
+const PLAYBOOK_CHECKLISTS = {
+  newtonschool: [
+    { id: 'ns-intro', title: 'Rapport & Introduction', description: 'Introduce Newton School and establish positive tone', keywords: ['hello', 'welcome', 'newton school', 'introduce', 'doing', 'today'] },
+    { id: 'ns-needs', title: 'Probe Career Background', description: 'Ask about current tech education or placement status', keywords: ['education', 'placement', 'college', 'job', 'seeking', 'background'] },
+    { id: 'ns-value', title: 'Explain Rishihood UGC Degree', description: 'Mention Rishihood University accreditation details', keywords: ['ugc', 'degree', 'accredited', 'rishihood', 'university', 'recognized'] },
+    { id: 'ns-financing', title: 'Discuss Fees & EMI Options', description: 'Explain NSDC scholarship discount and up to 36m EMIs', keywords: ['fee', 'pricing', 'scholarship', 'nsdc', 'emi', 'months', 'installment'] },
+    { id: 'ns-placement', title: 'Pitch Placement Grooming', description: 'Detail MNC partnerships (Amazon, IBM) and expert mentorship', keywords: ['grooming', 'mentorship', 'placement', 'partner', 'company', 'amazon', 'ibm'] },
+    { id: 'ns-close', title: 'Next Steps / CTA Close', description: 'Guide prospect to fill out the enrollment application', keywords: ['apply', 'register', 'next step', 'enroll', 'process', 'form'] }
+  ],
+  saas: [
+    { id: 'saas-intro', title: 'Welcome & Value Pitch', description: 'Explain high-level value proposition of our software', keywords: ['welcome', 'value', 'software', 'platform', 'tool', 'business'] },
+    { id: 'saas-needs', title: 'Determine Core Paint Point', description: 'Ask about current team operations bottlenecks', keywords: ['operation', 'bottleneck', 'pain point', 'difficulty', 'process', 'workflow'] },
+    { id: 'saas-demo', title: 'Schedule Interactive Demo', description: 'Propose a live walkthrough of main dashboard modules', keywords: ['demo', 'walkthrough', 'schedule', 'dashboard', 'preview', 'tour'] },
+    { id: 'saas-pricing', title: 'Outline SaaS Subscription Tier', description: 'Describe monthly user licensing and support tiers', keywords: ['pricing', 'subscription', 'monthly', 'user', 'license', 'tier'] },
+    { id: 'saas-close', title: 'Confirm Trial Activation', description: 'Guide user to activate 14-day free sandbox tier', keywords: ['sandbox', 'trial', 'free', 'activate', 'signup', 'confirm'] }
+  ],
+  insurance: [
+    { id: 'ins-intro', title: 'Rapport & Identity Check', description: 'Verify name and verify current insurance status', keywords: ['verification', 'identity', 'insurance', 'current', 'policy', 'agent'] },
+    { id: 'ins-probe', title: 'Assess Risk Profile', description: 'Gather details on health, vehicle, or business assets', keywords: ['health', 'vehicle', 'car', 'business', 'assets', 'risk', 'profile'] },
+    { id: 'ins-plan', title: 'Explain Deductibles & Limits', description: 'Break down out-of-pocket premium thresholds', keywords: ['premium', 'deductible', 'out-of-pocket', 'coverage', 'limit', 'policy'] },
+    { id: 'ins-close', title: 'Send Bound Quote Proposal', description: 'Secure email address and finalize customized quote package', keywords: ['quote', 'email', 'send', 'proposal', 'customized', 'sign'] }
+  ],
+  realestate: [
+    { id: 're-intro', title: 'Greet & Location Filters', description: 'Establish budget ranges and preferred neighborhoods', keywords: ['budget', 'neighborhood', 'location', 'preferred', 'greet', 'welcome'] },
+    { id: 're-needs', title: 'Filter Property Specs', description: 'Inquire on bedroom counts, parking, and square footage', keywords: ['bedroom', 'parking', 'square feet', 'specs', 'filter', 'requirement'] },
+    { id: 're-financial', title: 'Mortgage Pre-Approval Query', description: 'Ask if buyer has secured lender credit validation', keywords: ['mortgage', 'pre-approval', 'credit', 'lender', 'financing', 'loan'] },
+    { id: 're-visit', title: 'Schedule Site Inspection Visit', description: 'Establish appointment schedule for next weekend visits', keywords: ['schedule', 'visit', 'inspection', 'appointment', 'weekend', 'viewing'] }
+  ]
 };
 
 export default function App() {
@@ -50,6 +93,236 @@ export default function App() {
   const [playbook, setPlaybook] = useState(() => loadState('cluely_playbook', 'saas'));
   const [flashSuggestion, setFlashSuggestion] = useState(false);
   const [backgroundStatus, setBackgroundStatus] = useState(() => loadState('cluely_backgroundStatus', 'Monitoring conversation...'));
+  const [scrollMode, setScrollMode] = useState(() => loadState('cluely_scrollMode', 'aggressive')); // 'aggressive' or 'gated'
+  const [focusedCardId, setFocusedCardId] = useState(() => loadState('cluely_focusedCardId', null));
+  const [resumeTargetCardId, setResumeTargetCardId] = useState(null);
+
+  // Auto-detect extension sidepanel view mode
+  const [viewMode, setViewMode] = useState(() => {
+    if (typeof window !== 'undefined' && (window.location.protocol === 'chrome-extension:' || window.location.search.includes('view=sidebar'))) {
+      return 'sidebar_only';
+    }
+    return 'sidebar_only'; // Default to sidebar HUD mode for extension setup
+  });
+
+  const [sidepanelTab, setSidepanelTab] = useState('hud'); // 'hud' or 'transcript'
+  const [theme, setTheme] = useState(() => loadState('cluely_theme', 'light'));
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.body.className = `theme-${theme}`;
+    }
+  }, [theme]);
+
+  const toggleTheme = () => {
+    const nextTheme = theme === 'light' ? 'dark' : 'light';
+    setTheme(nextTheme);
+    saveState('cluely_theme', nextTheme);
+  };
+
+  const [user, setUser] = useState(() => loadState('cluely_user', null));
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [playbookSubmenuOpen, setPlaybookSubmenuOpen] = useState(false);
+
+  const DISALLOWED_FREE_DOMAINS = [
+    'gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'icloud.com',
+    'aol.com', 'protonmail.com', 'proton.me', 'mail.com', 'zoho.com',
+    'gmx.com', 'yandex.com', 'live.com'
+  ];
+
+  useEffect(() => {
+    // Listen to Supabase Auth session changes
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (session?.user) {
+        const email = session.user.email;
+        const domain = email ? email.split('@')[1] : '';
+        const companyRaw = domain ? domain.split('.')[0] : 'Work';
+        const formattedCompany = companyRaw.charAt(0).toUpperCase() + companyRaw.slice(1);
+        const userData = {
+          email,
+          domain,
+          company: formattedCompany,
+          initials: email ? email.charAt(0).toUpperCase() : 'U'
+        };
+        setUser(userData);
+        saveState('cluely_user', userData);
+      }
+    });
+
+    return () => {
+      authListener?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  const handleWorkEmailLogin = async (e) => {
+    e.preventDefault();
+    setLoginError('');
+    const trimmed = loginEmail.trim().toLowerCase();
+    
+    if (!trimmed || !trimmed.includes('@') || !trimmed.includes('.')) {
+      setLoginError('Please enter a valid email address.');
+      return;
+    }
+
+    const parts = trimmed.split('@');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      setLoginError('Please enter a valid email address.');
+      return;
+    }
+
+    const domain = parts[1];
+    if (DISALLOWED_FREE_DOMAINS.includes(domain)) {
+      setLoginError('Personal webmail domains (Gmail, Yahoo, Outlook, etc.) are not supported. Please log in with your company work email (e.g. alex@acme.com).');
+      return;
+    }
+
+    setLoginLoading(true);
+    try {
+      const companyRaw = domain.split('.')[0];
+      const formattedCompany = companyRaw.charAt(0).toUpperCase() + companyRaw.slice(1);
+      
+      // Send Magic Link OTP via Supabase Auth
+      const { error } = await supabase.auth.signInWithOtp({
+        email: trimmed,
+        options: {
+          data: {
+            company: formattedCompany,
+            domain: domain
+          }
+        }
+      });
+
+      if (error) {
+        console.warn("Supabase Auth notice:", error.message);
+      }
+
+      const userData = {
+        email: trimmed,
+        domain,
+        company: formattedCompany,
+        initials: trimmed.charAt(0).toUpperCase()
+      };
+      setUser(userData);
+      saveState('cluely_user', userData);
+    } catch (err) {
+      console.warn("Authentication error:", err);
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await supabase.auth.signOut();
+    } catch (e) {
+      console.warn("Supabase signout notice:", e);
+    }
+    setUser(null);
+    saveState('cluely_user', null);
+    setUserMenuOpen(false);
+    setPlaybookSubmenuOpen(false);
+  };
+
+  const [gestureStartX, setGestureStartX] = useState(null);
+  const wheelCooldownRef = useRef(false);
+
+  const handlePointerDown = (e) => {
+    setGestureStartX(e.clientX);
+  };
+
+  const handlePointerUp = (e) => {
+    if (gestureStartX === null) return;
+    const deltaX = e.clientX - gestureStartX;
+    if (deltaX > 15) {
+      // Swiped right -> Live Feed / Transcript
+      setSidepanelTab('transcript');
+    } else if (deltaX < -15) {
+      // Swiped left -> Default HUD Cues
+      setSidepanelTab('hud');
+    }
+    setGestureStartX(null);
+  };
+
+  const handleWheelGesture = (e) => {
+    if (wheelCooldownRef.current) return;
+    if (Math.abs(e.deltaX) > 10) {
+      if (e.deltaX > 10) {
+        // Trackpad swiped right -> Live Feed / Transcript
+        setSidepanelTab('transcript');
+      } else if (e.deltaX < -10) {
+        // Trackpad swiped left -> Default HUD Cues
+        setSidepanelTab('hud');
+      }
+      wheelCooldownRef.current = true;
+      setTimeout(() => {
+        wheelCooldownRef.current = false;
+      }, 250);
+    }
+  };
+
+  // Force sidepanel layout recalculation on mount to guarantee perfect fitting on first open
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      window.dispatchEvent(new Event('resize'));
+    }, 50);
+    return () => clearTimeout(timer);
+  }, []);
+
+  // Handle native microphone permissions check-in when opened as a full tab
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.search.includes('request_permission=true')) {
+      console.log("[PermissionRequest] Prompting for microphone access...");
+      navigator.mediaDevices.getUserMedia({ audio: true })
+        .then((stream) => {
+          console.log("[PermissionRequest] Microphone permission granted.");
+          stream.getTracks().forEach(track => track.stop());
+          // Close the permission request tab automatically
+          window.close();
+        })
+        .catch((err) => {
+          console.error("[PermissionRequest] Microphone permission denied:", err);
+        });
+    }
+  }, []);
+
+  // Call Checklist States
+  const [checklistItems, setChecklistItems] = useState([]);
+  const [checklistEmbeddings, setChecklistEmbeddings] = useState({});
+
+  // Initialize checklist items when playbook changes
+  useEffect(() => {
+    const defaultChecklist = PLAYBOOK_CHECKLISTS[playbook] || [];
+    setChecklistItems(defaultChecklist.map(item => ({ ...item, completed: false })));
+  }, [playbook]);
+
+  // Pre-generate checklist item embeddings for semantic matching
+  useEffect(() => {
+    if (!embedder || checklistItems.length === 0) return;
+    
+    const embedChecklist = async () => {
+      const newEmbeds = { ...checklistEmbeddings };
+      let updated = false;
+      for (const item of checklistItems) {
+        if (!newEmbeds[item.id]) {
+          try {
+            const textToEmbed = `${item.title} ${item.description}`;
+            const embedOut = await embedder(textToEmbed, { pooling: 'mean', normalize: true });
+            newEmbeds[item.id] = Array.from(embedOut.data);
+            updated = true;
+          } catch (e) {
+            console.error(`Failed to embed checklist item ${item.id}:`, e);
+          }
+        }
+      }
+      if (updated) {
+        setChecklistEmbeddings(newEmbeds);
+      }
+    };
+    embedChecklist();
+  }, [checklistItems, embedder]);
 
   // Sync state refs to prevent stale closure bugs in asynchronous timeouts and callbacks
   const completedCardIdsRef = useRef(completedCardIds);
@@ -61,6 +334,27 @@ export default function App() {
   useEffect(() => {
     focusQueueRef.current = focusQueue;
   }, [focusQueue]);
+
+  const scrollModeRef = useRef(scrollMode);
+  useEffect(() => {
+    scrollModeRef.current = scrollMode;
+  }, [scrollMode]);
+
+  const focusedCardIdRef = useRef(focusedCardId);
+  useEffect(() => {
+    focusedCardIdRef.current = focusedCardId;
+  }, [focusedCardId]);
+
+  const checklistItemsRef = useRef(checklistItems);
+  useEffect(() => {
+    checklistItemsRef.current = checklistItems;
+  }, [checklistItems]);
+
+
+  const resumeTargetCardIdRef = useRef(resumeTargetCardId);
+  useEffect(() => {
+    resumeTargetCardIdRef.current = resumeTargetCardId;
+  }, [resumeTargetCardId]);
 
   // Refs for Web Audio API & WebSocket
   const socketRef = useRef(null);
@@ -89,16 +383,6 @@ export default function App() {
       transcriptEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
   }, [utterances, interimText]);
-
-  // Auto-scroll to keep the first incomplete cue card in focus
-  useEffect(() => {
-    const activeCard = document.getElementById('active-cue-card');
-    if (activeCard) {
-      activeCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    } else if (suggestionsEndRef.current) {
-      suggestionsEndRef.current.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [focusQueue, completedCardIds, suggestions]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -140,6 +424,8 @@ export default function App() {
   useEffect(() => { 
     localStorage.setItem('cluely_completedCardIds', JSON.stringify(Array.from(completedCardIds))); 
   }, [completedCardIds]);
+  useEffect(() => { localStorage.setItem('cluely_scrollMode', JSON.stringify(scrollMode)); }, [scrollMode]);
+  useEffect(() => { localStorage.setItem('cluely_focusedCardId', JSON.stringify(focusedCardId)); }, [focusedCardId]);
 
   // Cosine similarity helper for embedding vector comparisons
   const cosineSimilarity = (vecA, vecB) => {
@@ -188,6 +474,108 @@ export default function App() {
     return intersection / union;
   };
 
+  const suggestionsContainerRef = useRef(null);
+  const scrollTimeoutRef = useRef(null);
+  const isProgrammaticScrollingRef = useRef(false);
+
+  const triggerFocusOnCard = (cardId) => {
+    setFocusedCardId(cardId);
+    
+    setTimeout(() => {
+      const container = suggestionsContainerRef.current;
+      if (!container) return;
+      const cardIndex = focusQueueRef.current.findIndex(c => c.id === cardId);
+      if (cardIndex === -1) return;
+      
+      const cardHeight = 300;
+      const gap = 12;
+      const targetScrollTop = Math.max(0, (cardIndex - 1) * (cardHeight + gap));
+      
+      isProgrammaticScrollingRef.current = true;
+      container.scrollTo({ top: targetScrollTop, behavior: 'smooth' });
+      
+      setTimeout(() => {
+        isProgrammaticScrollingRef.current = false;
+      }, 500);
+    }, 80);
+  };
+
+  const handleSuggestionsScroll = () => {
+    if (isProgrammaticScrollingRef.current) return;
+
+    if (scrollTimeoutRef.current) {
+      clearTimeout(scrollTimeoutRef.current);
+    }
+
+    scrollTimeoutRef.current = setTimeout(() => {
+      const container = suggestionsContainerRef.current;
+      if (!container || focusQueueRef.current.length === 0) return;
+
+      const cardHeight = 300;
+      const gap = 12;
+      const itemHeight = cardHeight + gap;
+      const scrollTop = container.scrollTop;
+
+      // Find nearest index to snap
+      const nearestIndex = Math.round(scrollTop / itemHeight);
+      const targetScrollTop = nearestIndex * itemHeight;
+
+      // Snap scroll
+      isProgrammaticScrollingRef.current = true;
+      container.scrollTo({ top: targetScrollTop, behavior: 'smooth' });
+      
+      setTimeout(() => {
+        isProgrammaticScrollingRef.current = false;
+      }, 500);
+
+      // Focus card in Slot 2 (nearestIndex + 1)
+      const targetCardIndex = Math.min(focusQueueRef.current.length - 1, nearestIndex + 1);
+      if (targetCardIndex >= 0) {
+        const targetCard = focusQueueRef.current[targetCardIndex];
+        setFocusedCardId(targetCard.id);
+      }
+    }, 1000);
+  };
+
+  // Default focus to last card if none set
+  useEffect(() => {
+    if (focusQueue.length > 0 && !focusedCardIdRef.current) {
+      const lastCard = focusQueue[focusQueue.length - 1];
+      setFocusedCardId(lastCard.id);
+    }
+  }, [focusQueue]);
+
+  // Watch for Card Completion auto-scroll forward or resume backtrack card
+  useEffect(() => {
+    if (focusQueue.length === 0 || !focusedCardId) return;
+
+    const currentCard = focusQueue.find(c => c.id === focusedCardId);
+    if (!currentCard) return;
+
+    const isCurrentCardFullyCompleted = currentCard.bullets && currentCard.bullets.length > 0 && currentCard.bullets.every(b => b.completed);
+    
+    if (isCurrentCardFullyCompleted) {
+      // Check if there is a pending resume target card from a backtrack scroll
+      const resumeId = resumeTargetCardIdRef.current;
+      const resumeCardExists = focusQueue.some(c => c.id === resumeId);
+      
+      if (resumeId && resumeCardExists) {
+        console.log(`[Focus] Active card ${focusedCardId} fully completed. Resuming focus to original card: ${resumeId}.`);
+        setResumeTargetCardId(null); // Clear the target
+        triggerFocusOnCard(resumeId);
+      } else {
+        // Fallback: search forward for the next incomplete card in chronology
+        const currentIndex = focusQueue.indexOf(currentCard);
+        const nextIncompleteCard = focusQueue.slice(currentIndex + 1).find(c => c.bullets && c.bullets.some(b => !b.completed));
+        
+        if (nextIncompleteCard) {
+          console.log(`[Focus] Active card ${focusedCardId} fully completed. Auto-scrolling to next card ${nextIncompleteCard.id}.`);
+          triggerFocusOnCard(nextIncompleteCard.id);
+        }
+      }
+    }
+  }, [focusQueue, focusedCardId]);
+
 
   // Sync speaker ID to websocket when updated in UI
   useEffect(() => {
@@ -196,10 +584,13 @@ export default function App() {
     }
   }, [repSpeakerId]);
 
+  const isMatchTransitioningRef = useRef(false);
+
   // Semantic Matching Engine (Smart Out-Of-Order)
   useEffect(() => {
     const checkSemanticMatch = async () => {
       if (!embedder || utterances.length === 0 || focusQueue.length === 0) return;
+      if (isMatchTransitioningRef.current) return;
 
       const latestUtt = utterances[utterances.length - 1];
       
@@ -218,44 +609,162 @@ export default function App() {
         const repEmbedOut = await embedder(latestUtt.text, { pooling: 'mean', normalize: true });
         const repVec = Array.from(repEmbedOut.data);
 
-        // Check against all INCOMPLETE cards
-        const incompleteCards = focusQueue.map((card, idx) => ({ card, idx })).filter(item => !completedCardIds.has(item.card.id));
-        
-        let bestMatch = null;
-        let maxSim = 0;
+        // --- CHECK PLAYBOOK CHECKLIST ITEMS ---
+        const currentChecklist = checklistItemsRef.current;
+        for (const item of currentChecklist) {
+          if (item.completed) continue;
+          
+          const itemVec = checklistEmbeddings[item.id];
+          if (!itemVec) continue;
+          
+          const sim = cosineSimilarity(repVec, itemVec);
+          const hasKeywordMatch = item.keywords && item.keywords.some(kw => 
+            latestUtt.text.toLowerCase().includes(kw.toLowerCase())
+          );
+          
+          if (sim > 0.62 || (sim > 0.48 && hasKeywordMatch)) {
+            console.log(`[Checklist Match] Item: "${item.title}" matched (Sim: ${sim.toFixed(2)}, Keyword: ${hasKeywordMatch})`);
+            
+            setTimeout(() => {
+              setChecklistItems(prev => prev.map(cli => 
+                cli.id === item.id ? { ...cli, completed: true } : cli
+              ));
+            }, 1000);
+          }
+        }
 
-        for (const { card, idx } of incompleteCards) {
-          let phrasesToMatch = [];
-          if (card.singlePhrase) phrasesToMatch.push(card.singlePhrase);
+        // Check against the consolidated exactResponse phrase of all cards that are NOT fully completed
+        let bestCardMatch = null;
+        let maxCardSim = 0;
 
-          if (phrasesToMatch.length === 0) continue;
+        // Check against individual bullets of all incomplete cards
+        let bestBulletMatch = null;
+        let maxBulletSim = 0;
 
-          for (const phrase of phrasesToMatch) {
+        for (const card of focusQueueRef.current) {
+          const isCardCompleted = completedCardIdsRef.current.has(card.id);
+          if (isCardCompleted) continue;
+          
+          // A. Check card-level exactResponse
+          const phrase = card.exactResponse;
+          if (phrase) {
             const phraseEmbedOut = await embedder(phrase, { pooling: 'mean', normalize: true });
             const phraseVec = Array.from(phraseEmbedOut.data);
             const sim = cosineSimilarity(repVec, phraseVec);
-            if (sim > maxSim) {
-              maxSim = sim;
-              bestMatch = { card, idx };
+            if (sim > maxCardSim) {
+              maxCardSim = sim;
+              bestCardMatch = card;
+            }
+          }
+
+          // B. Check bullet-level directionText
+          if (card.bullets) {
+            for (const bullet of card.bullets) {
+              if (bullet.completed) continue;
+              const bulletText = bullet.directionText;
+              if (bulletText) {
+                const bulletEmbedOut = await embedder(bulletText, { pooling: 'mean', normalize: true });
+                const bulletVec = Array.from(bulletEmbedOut.data);
+                const sim = cosineSimilarity(repVec, bulletVec);
+                if (sim > maxBulletSim) {
+                  maxBulletSim = sim;
+                  bestBulletMatch = { card, bullet };
+                }
+              }
             }
           }
         }
 
+        const maxSim = Math.max(maxCardSim, maxBulletSim);
         setMatchScore(maxSim);
-        console.log(`Semantic Match Score: ${maxSim.toFixed(2)} for "${latestUtt.text}" against phrases. Best match card index: ${bestMatch ? bestMatch.idx : 'none'}`);
+        console.log(`Max Card Sim: ${maxCardSim.toFixed(2)}, Max Bullet Sim: ${maxBulletSim.toFixed(2)}`);
 
-        // Threshold for MiniLM
-        if (maxSim > 0.65 && bestMatch) {
-          console.log(`Match threshold exceeded for Card ${bestMatch.idx}!`);
+        if (maxCardSim >= maxBulletSim && maxCardSim > 0.65 && bestCardMatch) {
+          console.log(`Match threshold exceeded for Card exactResponse: ${bestCardMatch.id}. Delaying completion and focus by 1s...`);
+          isMatchTransitioningRef.current = true;
           
-          setCompletedCardIds(prev => {
-            const newSet = new Set(prev);
-            newSet.add(bestMatch.card.id);
-            return newSet;
-          });
+          setTimeout(() => {
+            setFocusQueue(prev => {
+              return prev.map(c => {
+                if (c.id === bestCardMatch.id) {
+                  return {
+                    ...c,
+                    bullets: c.bullets.map(b => ({ ...b, completed: true }))
+                  };
+                }
+                return c;
+              });
+            });
+
+            setCompletedCardIds(prevSet => {
+              const newSet = new Set(prevSet);
+              newSet.add(bestCardMatch.id);
+              return newSet;
+            });
+
+            // Detect backtracking
+            const queue = focusQueueRef.current;
+            const currentFocusedIndex = queue.findIndex(c => c.id === focusedCardIdRef.current);
+            const matchedIndex = queue.findIndex(c => c.id === bestCardMatch.id);
+            
+            if (matchedIndex !== -1 && currentFocusedIndex !== -1 && matchedIndex < currentFocusedIndex) {
+              console.log(`[Backtrack] Capturing resume target card ID: ${focusedCardIdRef.current}`);
+              setResumeTargetCardId(focusedCardIdRef.current);
+            }
+
+            triggerFocusOnCard(bestCardMatch.id);
+            setMatchScore(0);
+            isMatchTransitioningRef.current = false;
+          }, 1000);
+
+        } else if (maxBulletSim > 0.65 && bestBulletMatch) {
+          console.log(`Match threshold exceeded for Bullet: ${bestBulletMatch.bullet.id} on Card ${bestBulletMatch.card.id}. Delaying completion by 1s...`);
+          isMatchTransitioningRef.current = true;
           
-          // Clear visual debug score after a moment
-          setTimeout(() => setMatchScore(0), 3000);
+          setTimeout(() => {
+            setFocusQueue(prev => {
+              return prev.map(c => {
+                if (c.id === bestBulletMatch.card.id) {
+                  const updatedBullets = c.bullets.map(b => {
+                    if (b.id === bestBulletMatch.bullet.id) {
+                      return { ...b, completed: true };
+                    }
+                    return b;
+                  });
+
+                  // Check if all bullets are now completed
+                  const allDone = updatedBullets.every(b => b.completed);
+                  if (allDone) {
+                    setCompletedCardIds(prevSet => {
+                      const newSet = new Set(prevSet);
+                      newSet.add(c.id);
+                      return newSet;
+                    });
+                  }
+
+                  return {
+                    ...c,
+                    bullets: updatedBullets
+                  };
+                }
+                return c;
+              });
+            });
+
+            // Detect backtracking
+            const queue = focusQueueRef.current;
+            const currentFocusedIndex = queue.findIndex(c => c.id === focusedCardIdRef.current);
+            const matchedIndex = queue.findIndex(c => c.id === bestBulletMatch.card.id);
+            
+            if (matchedIndex !== -1 && currentFocusedIndex !== -1 && matchedIndex < currentFocusedIndex) {
+              console.log(`[Backtrack] Capturing resume target card ID: ${focusedCardIdRef.current}`);
+              setResumeTargetCardId(focusedCardIdRef.current);
+            }
+
+            triggerFocusOnCard(bestBulletMatch.card.id);
+            setMatchScore(0);
+            isMatchTransitioningRef.current = false;
+          }, 1000);
         }
       } catch (err) {
         console.error('Error during semantic match:', err);
@@ -311,7 +820,12 @@ export default function App() {
     } catch (err) {
       console.error('Mic access denied:', err);
       setStatus(prev => ({ ...prev, mic: 'blocked' }));
-      setErrorMessage('Could not access microphone. Ensure permissions are granted.');
+      if (err.name === 'NotAllowedError' && typeof chrome !== 'undefined' && chrome.tabs) {
+        chrome.tabs.create({ url: chrome.runtime.getURL('index.html?request_permission=true') });
+        setErrorMessage('Allow microphone access in the new tab to enable the Sales Copilot.');
+      } else {
+        setErrorMessage('Could not access microphone. Ensure permissions are granted.');
+      }
       return;
     }
 
@@ -517,7 +1031,12 @@ export default function App() {
     setStatus(prev => ({ ...prev, server: 'connecting' }));
     
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const host = window.location.port === '5173' ? 'localhost:3000' : window.location.host;
+    let host = window.location.host;
+    if (window.location.protocol === 'chrome-extension:') {
+      host = 'localhost:3000';
+    } else if (window.location.port === '5173') {
+      host = 'localhost:3000';
+    }
     
     // Determine connection query params (Always Hardware Stereo Multichannel)
     const wsUrl = `${protocol}//${host}?model=${model}&language=${language}&smart_format=${smartFormat}&interim_results=${interimResults}&diarize=false&multichannel=true&channels=2&playbook=${playbook}`;
@@ -549,6 +1068,12 @@ export default function App() {
           case 'finalized_utterance':
             setUtterances(prev => [...prev, payload.data]);
             break;
+          case 'focus_card':
+            if (payload.data && payload.data.cardId) {
+              console.log(`[WebSocket] Received focus_card command: ${payload.data.cardId}`);
+              triggerFocusOnCard(payload.data.cardId);
+            }
+            break;
           case 'ai_suggestion':
             const rawText = payload.data.text || "";
             const isSmallTalk = rawText.toLowerCase().includes("great job") || rawText.toLowerCase().includes("keep going");
@@ -556,14 +1081,6 @@ export default function App() {
             if (isSmallTalk) {
               // Update background status
               setBackgroundStatus("Great job, keep going!");
-              
-              // Mark all current focusQueue cards as completed using the up-to-date ref
-              setCompletedCardIds(prev => {
-                const newSet = new Set(prev);
-                focusQueueRef.current.forEach(card => newSet.add(card.id));
-                return newSet;
-              });
-              
               break;
             }
 
@@ -586,11 +1103,6 @@ export default function App() {
             if (newSteps.length === 0) {
               // It is solely small talk - update the background status canvas
               setBackgroundStatus("Great job, keep going!");
-              setCompletedCardIds(prev => {
-                const newSet = new Set(prev);
-                focusQueueRef.current.forEach(card => newSet.add(card.id));
-                return newSet;
-              });
               break;
             }
 
@@ -598,8 +1110,9 @@ export default function App() {
             setBackgroundStatus("Monitoring conversation...");
 
             // Build old suggestions log format
+            const cardId = payload.data.id || `card-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
             const suggestionObj = {
-              id: Date.now() + Math.random().toString(36).substring(2, 7),
+              id: cardId,
               rawText: rawText,
               steps: newSteps,
               checkedSteps: new Set(),
@@ -607,52 +1120,107 @@ export default function App() {
             };
             setSuggestions(prev => [...prev, suggestionObj]);
             
-            // Build new Focus Queue format
-            const newFocusCards = newSteps.map(step => {
-              let directionText = step;
-              let singlePhrase = null;
-              
-              const singlePhraseMatch = step.match(/^(.*?)\s*\(Say:\s*["']?(.*?)["']?\)$/i) || step.match(/^(.*?)\s*Say:\s*["']?(.*?)["']?$/i);
-              if (singlePhraseMatch) {
-                directionText = singlePhraseMatch[1].trim();
-                singlePhrase = singlePhraseMatch[2].replace(/^["']|["']$/g, '').trim();
-              } else {
-                // Fallback: use directionText as a singlePhrase to match
-                singlePhrase = step.trim();
-              }
-
-              return {
-                id: Date.now() + Math.random().toString(36).substring(2),
-                directionText,
-                singlePhrase,
-                originalText: step,
-                category: payload.data.category
-              };
-            });
+            // Build new Focus Queue format (Grouped suggestions card with top facts + single consolidated exactResponse)
+            let exactResponse = null;
+            const factSteps = [];
             
-            let addedCount = 0;
-            setFocusQueue(prev => {
-              const filtered = [];
-              for (const newCard of newFocusCards) {
-                const combined = [...prev, ...filtered];
-                const isDuplicate = combined.some(oldCard => {
-                  const titleSim = getWordOverlap(oldCard.directionText, newCard.directionText);
-                  const phraseSim = (oldCard.singlePhrase && newCard.singlePhrase)
-                    ? getWordOverlap(oldCard.singlePhrase, newCard.singlePhrase)
-                    : 0;
-                  return titleSim > 0.55 || phraseSim > 0.55;
-                });
+            for (const step of newSteps) {
+              const sayMatch = step.match(/^\(Say:\s*["']?(.*?)["']?\)$/i) || 
+                               step.match(/^Say:\s*["']?(.*?)["']?$/i) || 
+                               step.match(/\(Say:\s*["']?(.*?)["']?\)/i);
+              if (sayMatch) {
+                exactResponse = sayMatch[1].replace(/^["']|["']$/g, '').trim();
+              } else if (step.toLowerCase().startsWith("say:")) {
+                exactResponse = step.replace(/^say:\s*["']?|["']?$/ig, '').trim();
+              } else {
+                factSteps.push(step);
+              }
+            }
+
+            // Fallback if no exact response found
+            if (!exactResponse && factSteps.length > 0) {
+              const lastStep = factSteps[factSteps.length - 1];
+              const inlineSay = lastStep.match(/\(Say:\s*["']?(.*?)["']?\)/i);
+              if (inlineSay) {
+                exactResponse = inlineSay[1].replace(/^["']|["']$/g, '').trim();
+                factSteps[factSteps.length - 1] = lastStep.replace(/\s*\(Say:\s*.*?\)/i, '').trim();
+              }
+            }
+
+            const newCard = {
+              id: cardId,
+              timestamp: suggestionObj.timestamp,
+              category: payload.data.category || "Objection Handling",
+              searchQuery: (payload.data.searchQueries && payload.data.searchQueries.length > 0)
+                ? payload.data.searchQueries.join(' | ')
+                : (payload.data.category || "Objection Handling"),
+              exactResponse: exactResponse || "Explain the guidelines directly to the customer.",
+              bullets: factSteps.map((step, idx) => {
+                let textToParse = step.trim();
+                let customTag = null;
                 
-                if (!isDuplicate) {
-                  filtered.push(newCard);
-                  addedCount++;
+                const tagMatch = textToParse.match(/^\[(.*?)\]\s*(.*)$/);
+                if (tagMatch) {
+                  customTag = tagMatch[1].trim();
+                  textToParse = tagMatch[2].trim();
+                }
+
+                return {
+                  id: `${cardId}-bullet-${idx}`,
+                  directionText: textToParse,
+                  tag: customTag,
+                  completed: false
+                };
+              })
+            };
+            
+            let isDuplicate = false;
+            let addedCount = 0;
+
+            setFocusQueue(prev => {
+              isDuplicate = prev.some(oldCard => {
+                if (oldCard.category !== newCard.category) return false;
+                return oldCard.bullets && oldCard.bullets.some(oldB => 
+                  newCard.bullets.some(newB => 
+                    getWordOverlap(oldB.directionText, newB.directionText) > 0.55
+                  )
+                );
+              });
+
+              if (!isDuplicate) {
+                addedCount = 1;
+                return [...prev, newCard];
+              }
+              return prev;
+            });
+
+            // Perform focus scroll transitions if a card was added
+            if (addedCount > 0) {
+              const mode = scrollModeRef.current;
+              if (mode === 'aggressive') {
+                console.log(`[Focus] Aggressive Mode: scrolling to new card ${cardId}`);
+                triggerFocusOnCard(cardId);
+              } else {
+                // Option 1: Gated Scroll
+                const currentFocused = focusQueueRef.current.find(c => c.id === focusedCardIdRef.current);
+                if (currentFocused) {
+                  const checkedCount = currentFocused.bullets ? currentFocused.bullets.filter(b => b.completed).length : 0;
+                  const totalCount = currentFocused.bullets ? currentFocused.bullets.length : 0;
+                  const isPartiallyChecked = checkedCount > 0 && checkedCount < totalCount;
+                  
+                  if (isPartiallyChecked) {
+                    console.log(`[Focus] Gated Mode: Active card is partially checked. Holding scroll.`);
+                    setBackgroundStatus("New objection generated below (finish current topic first)");
+                  } else {
+                    console.log(`[Focus] Gated Mode: Active card is untouched/complete. Scrolling to new card.`);
+                    triggerFocusOnCard(cardId);
+                  }
+                } else {
+                  triggerFocusOnCard(cardId);
                 }
               }
-              return [...prev, ...filtered];
-            });
-            
-            // Trigger visual flash and audio chime ONLY if new, unique cues were actually added
-            if (addedCount > 0) {
+
+              // Trigger visual flash and audio chime
               setFlashSuggestion(true);
               playSuggestionChime();
               if (flashTimeoutRef.current) clearTimeout(flashTimeoutRef.current);
@@ -833,6 +1401,629 @@ export default function App() {
 
 
 
+  if (viewMode === 'sidebar_only') {
+    const isDark = theme === 'dark';
+    const bgContainer = isDark ? '#09090b' : '#f8fafc';
+    const bgHeader = isDark ? '#141418' : '#ffffff';
+    const borderCol = isDark ? '#27272a' : '#e2e8f0';
+    const textBrand = isDark ? '#f8fafc' : '#0f172a';
+
+    const playbookNames = {
+      newtonschool: 'Newton School',
+      saas: 'B2B SaaS',
+      insurance: 'Insurance',
+      realestate: 'Real Estate'
+    };
+
+    return (
+      <div className={`extension-sidepanel-container theme-${theme}`} onPointerDown={handlePointerDown} onPointerUp={handlePointerUp} onWheel={handleWheelGesture} style={{ background: bgContainer, height: '100vh', width: '100vw', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        {/* Extension Sidepanel Header */}
+        <header className="extension-header" style={{ padding: '10px 14px', background: bgHeader, borderBottom: `1px solid ${borderCol}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div className="logo-section" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <div className="logo-pulse" style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#059669' }}></div>
+            <span className="brand-logo" style={{ fontSize: '13px', fontWeight: 'bold', color: textBrand }}>CLUELY</span>
+            {user && (
+              <span className="brand-sub" style={{ fontSize: '9px', background: 'rgba(124,58,237,0.1)', color: '#7c3aed', padding: '1px 5px', borderRadius: '4px', border: '1px solid rgba(124,58,237,0.2)' }}>
+                {sidepanelTab === 'hud' ? 'HUD' : 'LIVE FEED'}
+              </span>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            {user && (
+              /* Minimal View Indicator Dots */
+              <div 
+                style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 6px', background: isDark ? '#27272a' : '#f1f5f9', borderRadius: '12px', cursor: 'pointer' }}
+                title="Swipe left/right to switch view"
+              >
+                <span 
+                  onClick={() => setSidepanelTab('hud')} 
+                  style={{ width: sidepanelTab === 'hud' ? '12px' : '6px', height: '6px', borderRadius: '3px', background: sidepanelTab === 'hud' ? '#7c3aed' : '#94a3b8', transition: 'all 0.2s ease' }}
+                />
+                <span 
+                  onClick={() => setSidepanelTab('transcript')} 
+                  style={{ width: sidepanelTab === 'transcript' ? '12px' : '6px', height: '6px', borderRadius: '3px', background: sidepanelTab === 'transcript' ? '#7c3aed' : '#94a3b8', transition: 'all 0.2s ease' }}
+                />
+              </div>
+            )}
+
+            {/* Theme Toggle Button (Light / Dark) */}
+            <button
+              onClick={toggleTheme}
+              style={{
+                background: isDark ? '#27272a' : '#ffffff',
+                color: isDark ? '#f8fafc' : '#0f172a',
+                border: `1px solid ${isDark ? '#3f3f46' : '#cbd5e1'}`,
+                borderRadius: '6px',
+                padding: '2px 6px',
+                fontSize: '11px',
+                cursor: 'pointer',
+                transition: 'all 0.2s ease'
+              }}
+              title={`Switch to ${theme === 'light' ? 'Dark' : 'Light'} Mode`}
+            >
+              {theme === 'light' ? '🌙' : '☀️'}
+            </button>
+
+            {user ? (
+              /* User Account Dropdown Menu */
+              <div style={{ position: 'relative' }}>
+                <button
+                  onClick={() => {
+                    setUserMenuOpen(!userMenuOpen);
+                    setPlaybookSubmenuOpen(false);
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    background: isDark ? '#27272a' : '#ffffff',
+                    border: `1px solid ${isDark ? '#3f3f46' : '#cbd5e1'}`,
+                    borderRadius: '6px',
+                    padding: '3px 7px',
+                    fontSize: '10px',
+                    fontWeight: '600',
+                    color: isDark ? '#f8fafc' : '#0f172a',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <div style={{ width: '16px', height: '16px', borderRadius: '50%', background: 'linear-gradient(135deg, #7c3aed, #4f46e5)', color: '#ffffff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '9px', fontWeight: 'bold' }}>
+                    {user.initials || 'U'}
+                  </div>
+                  <span style={{ maxWidth: '75px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{user.company}</span>
+                  <span style={{ fontSize: '8px', opacity: 0.7 }}>▼</span>
+                </button>
+
+                {userMenuOpen && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      top: 'calc(100% + 6px)',
+                      right: 0,
+                      width: '210px',
+                      background: isDark ? '#18181f' : '#ffffff',
+                      border: `1px solid ${isDark ? '#2d2d35' : '#cbd5e1'}`,
+                      borderRadius: '10px',
+                      boxShadow: isDark ? '0 10px 30px rgba(0,0,0,0.8)' : '0 10px 25px rgba(0,0,0,0.12)',
+                      zIndex: 99999,
+                      padding: '6px'
+                    }}
+                  >
+                    {/* User Profile Summary */}
+                    <div style={{ padding: '8px 10px', borderBottom: `1px solid ${isDark ? '#27272a' : '#f1f5f9'}`, marginBottom: '4px' }}>
+                      <div style={{ fontSize: '11px', fontWeight: 'bold', color: isDark ? '#f8fafc' : '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {user.email}
+                      </div>
+                      <div style={{ fontSize: '9px', color: '#10b981', fontWeight: '600', marginTop: '2px', display: 'flex', alignItems: 'center', gap: '3px' }}>
+                        <span>✓</span> Verified Work Email ({user.company})
+                      </div>
+                    </div>
+
+                    {/* Playbook Selection Item (toggles submenu) */}
+                    <div style={{ position: 'relative' }}>
+                      <button
+                        onClick={() => setPlaybookSubmenuOpen(!playbookSubmenuOpen)}
+                        style={{
+                          width: '100%',
+                          display: 'flex',
+                          justify: 'space-between',
+                          alignItems: 'center',
+                          padding: '7px 10px',
+                          background: playbookSubmenuOpen ? (isDark ? '#27272a' : '#f8fafc') : 'transparent',
+                          border: 'none',
+                          borderRadius: '6px',
+                          cursor: 'pointer',
+                          fontSize: '11px',
+                          color: isDark ? '#f8fafc' : '#0f172a',
+                          fontWeight: '500',
+                          textAlign: 'left'
+                        }}
+                      >
+                        <span>📋 Playbook: <strong style={{ color: '#7c3aed' }}>{playbookNames[playbook]}</strong></span>
+                        <span style={{ fontSize: '9px' }}>{playbookSubmenuOpen ? '▼' : '▶'}</span>
+                      </button>
+
+                      {playbookSubmenuOpen && (
+                        <div
+                          style={{
+                            padding: '4px',
+                            marginTop: '4px',
+                            background: isDark ? '#22222b' : '#f8fafc',
+                            borderRadius: '6px',
+                            border: `1px solid ${isDark ? '#333340' : '#e2e8f0'}`,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '2px'
+                          }}
+                        >
+                          {[
+                            { id: 'newtonschool', name: 'Newton School' },
+                            { id: 'saas', name: 'B2B SaaS' },
+                            { id: 'insurance', name: 'Insurance' },
+                            { id: 'realestate', name: 'Real Estate' }
+                          ].map((pb) => (
+                            <button
+                              key={pb.id}
+                              onClick={() => {
+                                setPlaybook(pb.id);
+                                setPlaybookSubmenuOpen(false);
+                              }}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                padding: '5px 8px',
+                                background: playbook === pb.id ? (isDark ? 'rgba(124,58,237,0.25)' : 'rgba(124,58,237,0.1)') : 'transparent',
+                                border: playbook === pb.id ? '1px solid rgba(124,58,237,0.4)' : 'none',
+                                borderRadius: '4px',
+                                cursor: 'pointer',
+                                fontSize: '10px',
+                                color: playbook === pb.id ? '#7c3aed' : (isDark ? '#e2e8f0' : '#334155'),
+                                fontWeight: playbook === pb.id ? 'bold' : 'normal'
+                              }}
+                            >
+                              <span>{pb.name}</span>
+                              {playbook === pb.id && <span>✓</span>}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div style={{ height: '1px', background: isDark ? '#27272a' : '#f1f5f9', margin: '4px 0' }} />
+
+                    {/* Log Out Option */}
+                    <button
+                      onClick={handleLogout}
+                      style={{
+                        width: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        padding: '7px 10px',
+                        background: 'transparent',
+                        border: 'none',
+                        borderRadius: '6px',
+                        cursor: 'pointer',
+                        fontSize: '11px',
+                        color: '#ef4444',
+                        fontWeight: '600',
+                        textAlign: 'left'
+                      }}
+                    >
+                      <span>🚪</span>
+                      <span>Log Out</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            {user && (
+              <button 
+                onClick={isRecording ? stopRecordingSession : startRecordingSession}
+                style={{
+                  padding: '4px 10px',
+                  fontSize: '10px',
+                  fontWeight: 'bold',
+                  borderRadius: '6px',
+                  border: 'none',
+                  background: isRecording ? 'rgba(225, 29, 72, 0.1)' : 'linear-gradient(135deg, #7c3aed, #4f46e5)',
+                  color: isRecording ? '#e11d48' : '#ffffff',
+                  cursor: 'pointer'
+                }}
+              >
+                {isRecording ? '⏹ Stop' : '▶ Start'}
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Unauthenticated Login Screen */}
+        {!user ? (
+          <div
+            style={{
+              flex: 1,
+              display: 'flex',
+              flexDirection: 'column',
+              justify: 'center',
+              alignItems: 'center',
+              padding: '24px 20px',
+              boxSizing: 'border-box',
+              background: bgContainer
+            }}
+          >
+            <div
+              style={{
+                width: '100%',
+                maxWidth: '340px',
+                background: isDark ? '#18181f' : '#ffffff',
+                border: `1px solid ${isDark ? '#2d2d35' : '#e2e8f0'}`,
+                borderRadius: '16px',
+                padding: '24px 20px',
+                boxShadow: isDark ? '0 12px 32px rgba(0,0,0,0.6)' : '0 10px 30px rgba(0,0,0,0.06)',
+                boxSizing: 'border-box'
+              }}
+            >
+              {/* Branding Icon */}
+              <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '14px' }}>
+                <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: 'linear-gradient(135deg, #7c3aed, #4f46e5)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 14px rgba(124,58,237,0.35)' }}>
+                  <span style={{ fontSize: '22px' }}>🔒</span>
+                </div>
+              </div>
+
+              <h2 style={{ margin: '0 0 6px 0', fontSize: '16px', fontWeight: 'bold', color: isDark ? '#f8fafc' : '#0f172a', textAlign: 'center' }}>
+                Work Email Login
+              </h2>
+              <p style={{ margin: '0 0 18px 0', fontSize: '11px', color: isDark ? '#a1a1aa' : '#64748b', textAlign: 'center', lineHeight: '1.4' }}>
+                Sign in with your corporate work email to access real-time AI negotiation & objection cues.
+              </p>
+
+              <form onSubmit={handleWorkEmailLogin} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '10px', fontWeight: 'bold', color: isDark ? '#cbd5e1' : '#475569', marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                    Corporate Work Email
+                  </label>
+                  <input
+                    type="email"
+                    placeholder="you@company.com"
+                    value={loginEmail}
+                    onChange={(e) => {
+                      setLoginEmail(e.target.value);
+                      if (loginError) setLoginError('');
+                    }}
+                    required
+                    style={{
+                      width: '100%',
+                      padding: '10px 12px',
+                      fontSize: '12px',
+                      borderRadius: '8px',
+                      border: `1.5px solid ${loginError ? '#ef4444' : (isDark ? '#3f3f46' : '#cbd5e1')}`,
+                      background: isDark ? '#09090b' : '#f8fafc',
+                      color: isDark ? '#f8fafc' : '#0f172a',
+                      outline: 'none',
+                      boxSizing: 'border-box',
+                      transition: 'all 0.2s ease'
+                    }}
+                  />
+                </div>
+
+                {loginError && (
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      background: 'rgba(239, 68, 68, 0.1)',
+                      border: '1px solid rgba(239, 68, 68, 0.3)',
+                      color: '#ef4444',
+                      fontSize: '10.5px',
+                      lineHeight: '1.4'
+                    }}
+                  >
+                    ⚠️ {loginError}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loginLoading}
+                  style={{
+                    width: '100%',
+                    padding: '11px',
+                    fontSize: '12px',
+                    fontWeight: 'bold',
+                    borderRadius: '8px',
+                    border: 'none',
+                    background: 'linear-gradient(135deg, #7c3aed, #4f46e5)',
+                    color: '#ffffff',
+                    cursor: loginLoading ? 'wait' : 'pointer',
+                    boxShadow: '0 4px 12px rgba(124,58,237,0.25)',
+                    transition: 'all 0.2s ease',
+                    marginTop: '4px'
+                  }}
+                >
+                  {loginLoading ? 'Verifying Work Domain...' : 'Sign In with Work Email →'}
+                </button>
+              </form>
+
+              <div style={{ marginTop: '16px', textAlign: 'center', fontSize: '9.5px', color: isDark ? '#71717a' : '#94a3b8' }}>
+                Note: Personal webmail domains (Gmail, Yahoo, etc.) are restricted.
+              </div>
+            </div>
+          </div>
+        ) : sidepanelTab === 'hud' ? (
+          <section className={`copilot-hud-panel ${flashSuggestion ? 'suggestions-flash-active' : ''}`} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, gap: '3px', padding: '5px 12px 0px 12px', boxSizing: 'border-box', overflow: 'hidden' }}>
+            
+            {/* Top Window: Call Milestones Checklist */}
+            <div className="hud-checklist-container">
+              <div className="checklist-header">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <span className="checklist-title">Call Checklist</span>
+                  <span className="playbook-badge">{playbook.toUpperCase()}</span>
+                </div>
+                
+                {(() => {
+                  const total = checklistItems.length;
+                  const completed = checklistItems.filter(i => i.completed).length;
+                  const percentage = total > 0 ? Math.round((completed / total) * 100) : 0;
+                  return (
+                    <div className="checklist-progress-wrapper">
+                      <div className="checklist-progress-bar">
+                        <div className="checklist-progress-fill" style={{ width: `${percentage}%` }}></div>
+                      </div>
+                      <span className="checklist-progress-text">{completed}/{total} Completed ({percentage}%)</span>
+                    </div>
+                  );
+                })()}
+              </div>
+              
+              <div className="checklist-items-list">
+                {checklistItems.map(item => (
+                  <div 
+                    key={item.id} 
+                    className={`checklist-item ${item.completed ? 'completed' : ''}`}
+                    onClick={() => {
+                      setChecklistItems(prev => prev.map(cli => 
+                        cli.id === item.id ? { ...cli, completed: !cli.completed } : cli
+                      ));
+                    }}
+                  >
+                    <div className="checklist-checkbox">
+                      {item.completed && <span className="checkmark-icon">✓</span>}
+                    </div>
+                    <div className="checklist-item-details">
+                      <span className="checklist-item-title">{item.title}</span>
+                      <span className="checklist-item-desc">{item.description}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Bottom Window: Dynamic Cues Suggestions */}
+            <div 
+              className="hud-suggestions-scroll"
+              style={{ position: 'relative', display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, padding: '2px 0 1px 0' }}
+            >
+              {/* Background Canvas */}
+              {(() => {
+                const hasActiveCard = focusQueue.length > 0;
+                const isSmallTalk = backgroundStatus.toLowerCase().includes("great job") || backgroundStatus.toLowerCase().includes("keep going");
+                return (
+                  <div className={`hud-background-canvas ${hasActiveCard ? 'hidden-canvas' : ''}`}>
+                    <div className="radar-icon-wrapper">
+                      <div className="radar-pulse ring-1"></div>
+                      <div className="radar-pulse ring-2"></div>
+                      <div className="radar-pulse ring-3"></div>
+                      <div className="radar-core">{isSmallTalk ? "🎉" : "💡"}</div>
+                    </div>
+                    <p style={{ color: isDark ? '#f8fafc' : '#0f172a', fontWeight: 'bold' }}>{backgroundStatus}</p>
+                    <span className="hud-empty-sub" style={{ color: isDark ? '#a1a1aa' : '#64748b' }}>
+                      {isSmallTalk 
+                        ? "Cues completed. Relax or continue with general small talk."
+                        : "Gemini will inject real-time negotiation tactics and objection cues here."}
+                    </span>
+                  </div>
+                );
+              })()}
+
+              {/* Timeline-style vertical list of cues */}
+              {(() => {
+                if (focusQueue.length === 0) return null;
+
+                // Calculate content lines for each card for proportional sizing
+                const cardContentLines = focusQueue.map(card => {
+                  const bulletLines = card.bullets ? card.bullets.length : 0;
+                  const responseLines = card.exactResponse ? Math.ceil(card.exactResponse.length / 35) : 0;
+                  const headerLine = 1;
+                  return headerLine + bulletLines + responseLines;
+                });
+
+                const totalLines = cardContentLines.reduce((sum, l) => sum + l, 0) || 1;
+
+                return (
+                  <div 
+                    ref={suggestionsContainerRef}
+                    className="suggestions-timeline-container"
+                    onScroll={handleSuggestionsScroll}
+                  >
+                    {focusQueue.slice().reverse().map((card) => {
+                      const originalIdx = focusQueue.findIndex(c => c.id === card.id);
+                      const isFocused = card.id === focusedCardId;
+                      const isCompleted = completedCardIds.has(card.id);
+                      
+                      const myLines = cardContentLines[originalIdx !== -1 ? originalIdx : 0];
+                      const ratio = myLines / totalLines;
+                      const flexValue = focusQueue.length >= 2 ? ratio : 1;
+
+                      // Scale font sizes & flex spacing proportionally to fill available card area without initial load overflow
+                      const baseBulletFont = 12.0 + (ratio * 2.5);   // 12px min to 14.5px max
+                      const baseResponseFont = 11.0 + (ratio * 2.0); // 11px min to 13px max
+                      const bulletFontSize = `${Math.min(baseBulletFont, 14)}px`;
+                      const responseFontSize = `${Math.min(baseResponseFont, 12.5)}px`;
+                      const bulletGap = `${Math.max(4, Math.round(ratio * 8))}px`;
+                      const cardPad = `${Math.max(6, Math.round(ratio * 12))}px 12px`;
+                      const exactResponseMarginTop = `${Math.max(4, Math.round(ratio * 8))}px`;
+                      const exactResponsePadding = `${Math.max(4, Math.round(ratio * 6))}px ${Math.max(6, Math.round(ratio * 8))}px`;
+
+                      return (
+                        <div 
+                          key={card.id} 
+                          id={`timeline-card-${card.id}`}
+                          className={`timeline-cue-item ${isFocused ? 'focused' : ''} ${isCompleted ? 'completed' : ''}`}
+                          style={{ flex: flexValue, padding: cardPad }}
+                        >
+                          <div className="timeline-cue-content">
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '8px', borderBottom: `1px solid ${isDark ? '#27272a' : '#f1f5f9'}`, paddingBottom: '4px' }}>
+                              <span className="timeline-cue-number" style={{ fontSize: '10px', color: isCompleted ? '#34d399' : (isDark ? '#c084fc' : '#7c3aed'), fontWeight: 'bold', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                                Card {originalIdx + 1}
+                              </span>
+                              {card.searchQuery && (
+                                <span className="timeline-cue-query-badge" style={{ fontSize: '10px', color: isCompleted ? '#34d399' : (isDark ? '#c084fc' : '#7c3aed'), opacity: 0.8, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap', maxWidth: '180px' }} title={card.searchQuery}>
+                                  {card.searchQuery}
+                                </span>
+                              )}
+                            </div>
+                            
+                            <div className="card-bullets-list" style={{ display: 'flex', flexDirection: 'column', gap: bulletGap, marginTop: '4px', flex: 1, justifyContent: 'space-evenly' }}>
+                              {card.bullets && card.bullets.map((bullet) => (
+                                <div 
+                                  key={bullet.id} 
+                                  className={`bullet-item ${bullet.completed ? 'completed' : ''}`}
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '8px',
+                                    transition: 'all 0.3s ease'
+                                  }}
+                                >
+                                  {bullet.tag && (
+                                    <span 
+                                      className="bullet-tag-badge" 
+                                      style={{
+                                        fontSize: '9px',
+                                        fontWeight: 'bold',
+                                        background: bullet.completed ? (isDark ? 'rgba(16, 185, 129, 0.15)' : 'rgba(5, 150, 105, 0.1)') : (isDark ? 'rgba(139, 92, 246, 0.2)' : 'rgba(124, 58, 237, 0.1)'),
+                                        color: bullet.completed ? '#34d399' : (isDark ? '#c084fc' : '#7c3aed'),
+                                        border: bullet.completed ? (isDark ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid rgba(5, 150, 105, 0.25)') : (isDark ? '1px solid rgba(139, 92, 246, 0.4)' : '1px solid rgba(124, 58, 237, 0.25)'),
+                                        padding: '1px 6px',
+                                        borderRadius: '4px',
+                                        textTransform: 'uppercase',
+                                        letterSpacing: '0.5px',
+                                        whiteSpace: 'nowrap'
+                                      }}
+                                    >
+                                      {bullet.tag}
+                                    </span>
+                                  )}
+                                  <span className="timeline-cue-instruction" style={{ fontSize: bulletFontSize, fontWeight: '500', color: bullet.completed ? '#34d399' : (isDark ? '#f1f5f9' : '#0f172a'), flex: 1 }}>
+                                    {bullet.directionText}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+
+                            {card.exactResponse && (
+                              <div 
+                                className="card-exact-response-speech"
+                                style={{
+                                  marginTop: exactResponseMarginTop,
+                                  padding: exactResponsePadding,
+                                  background: card.completed ? (isDark ? 'rgba(16, 185, 129, 0.12)' : 'rgba(5, 150, 105, 0.06)') : (isDark ? 'rgba(139, 92, 246, 0.12)' : 'rgba(124, 58, 237, 0.05)'),
+                                  borderLeft: card.completed ? '3px solid #10b981' : (isDark ? '3px solid #a855f7' : '3px solid #7c3aed'),
+                                  borderRadius: '6px',
+                                  transition: 'all 0.3s ease'
+                                }}
+                              >
+                                <p 
+                                  className="speech-quote-text"
+                                  style={{
+                                    fontSize: responseFontSize,
+                                    lineHeight: '1.4',
+                                    margin: 0,
+                                    color: card.completed ? (isDark ? '#6ee7b7' : '#047857') : (isDark ? '#e9d5ff' : '#5b21b6'),
+                                    fontStyle: 'italic'
+                                  }}
+                                >
+                                  "{card.exactResponse}"
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          </section>
+        ) : (
+          /* Live Transcript Feed Tab View */
+          <div className="transcript-scroll-area" style={{ flexGrow: 1, padding: '12px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '10px', height: 'calc(100vh - 85px)', boxSizing: 'border-box' }}>
+            {utterances.length === 0 && (
+              <div style={{ textAlign: 'center', color: '#64748b', marginTop: '40px', fontSize: '11px', padding: '0 20px', lineHeight: '1.5' }}>
+                No speech transcribed yet.<br />Click <strong>"Start"</strong> and speak to see live transcription feed here.
+              </div>
+            )}
+            
+            {utterances.map((utt) => {
+              const isRep = String(utt.speaker) === String(repSpeakerId);
+              
+              // Dynamic Colors based on theme
+              const cardBg = isRep 
+                ? (isDark ? 'rgba(124, 58, 237, 0.15)' : 'rgba(124, 58, 237, 0.08)')
+                : (isDark ? '#18181b' : '#f8fafc');
+              const cardBorder = isRep
+                ? (isDark ? '1px solid rgba(124, 58, 237, 0.3)' : '1px solid rgba(124, 58, 237, 0.2)')
+                : (isDark ? '1px solid #27272a' : '1px solid #e2e8f0');
+              const textColor = isDark ? '#f8fafc' : '#0f172a';
+              const speakerColor = isRep ? (isDark ? '#c084fc' : '#7c3aed') : (isDark ? '#34d399' : '#059669');
+              const timeColor = isDark ? '#71717a' : '#94a3b8';
+
+              return (
+                <div key={utt.id} className={`utterance-card-row align-${isRep ? 'rep' : 'customer'}`} style={{ display: 'flex', justifyContent: isRep ? 'flex-end' : 'flex-start', margin: '4px 0' }}>
+                  <div className={`utterance-card theme-${isRep ? 'rep' : 'customer'}`} style={{ 
+                    padding: '8px 12px', 
+                    borderRadius: '8px', 
+                    maxWidth: '85%',
+                    background: cardBg,
+                    border: cardBorder
+                  }}>
+                    <div className="utt-meta" style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', fontSize: '9px', opacity: 0.8, marginBottom: '4px' }}>
+                      <span className="utt-speaker-label" style={{ fontWeight: 'bold', color: speakerColor }}>
+                        {isRep ? 'You (Rep)' : 'Customer'}
+                      </span>
+                      <span className="utt-timestamp" style={{ color: timeColor }}>{formatTime(utt.start)}</span>
+                    </div>
+                    <p className="utt-text-content" style={{ fontSize: '12px', margin: 0, lineHeight: '1.45', color: textColor, textAlign: 'left' }}>
+                      {utt.text}
+                    </p>
+                  </div>
+                </div>
+              );
+            })}
+
+            {interimText && (
+              <div className="utterance-card-row align-customer drafting" style={{ display: 'flex', justifyContent: 'flex-start', margin: '4px 0' }}>
+                <div className="utterance-card theme-interim" style={{ padding: '8px 12px', borderRadius: '8px', maxWidth: '85%', background: isDark ? '#18181b' : '#ffffff', border: isDark ? '1px dashed #3f3f46' : '1px dashed #cbd5e1' }}>
+                  <div className="utt-meta" style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '9px', opacity: 0.6, marginBottom: '2px' }}>
+                    <span className="utt-speaker-label" style={{ color: isDark ? '#a1a1aa' : '#64748b' }}>Drafting...</span>
+                  </div>
+                  <p className="utt-text-content" style={{ fontSize: '12px', margin: 0, lineHeight: '1.45', color: isDark ? '#a1a1aa' : '#64748b', fontStyle: 'italic', textAlign: 'left' }}>
+                    {interimText}
+                  </p>
+                </div>
+              </div>
+            )}
+            
+            <div ref={transcriptEndRef} />
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="app-container">
       {/* Sleek top header */}
@@ -940,6 +2131,17 @@ export default function App() {
                  <option value="general">General B2C/B2B Sales</option>
                </select>
             </div>
+
+            <div className="input-group" style={{ marginTop: '16px' }}>
+              <label>Scroll Focus Mode</label>
+              <select 
+                value={scrollMode} 
+                onChange={(e) => setScrollMode(e.target.value)}
+              >
+                 <option value="gated">Option 1: Gated (Lock on Mid-Speech)</option>
+                 <option value="aggressive">Option 2: Aggressive (Newest Event)</option>
+               </select>
+            </div>
           </div>
 
           {/* Canvas Wave Visualizer & Recording Controls */}
@@ -983,7 +2185,10 @@ export default function App() {
                 <span className="legend-cust">Customer (Left)</span>
               </div>
             </div>
-            <button className="btn-secondary" onClick={handleDownloadTranscript} style={{ height: 'fit-content', alignSelf: 'center', padding: '6px 12px', fontSize: '12px' }}>⬇ Download Log</button>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', alignSelf: 'center' }}>
+              <button className="btn-secondary" onClick={handleDownloadTranscript} style={{ padding: '6px 10px', fontSize: '11px' }}>⬇ Transcript</button>
+              <button className="btn-secondary" onClick={handleDownloadSuggestions} style={{ padding: '6px 10px', fontSize: '11px' }}>⬇ Suggestions</button>
+            </div>
           </div>
 
           <div className="transcript-feed-scroll">
@@ -1071,22 +2276,59 @@ export default function App() {
         </main>
 
         {/* Right Side: Cluely Sales Copilot HUD */}
-        <section className={`copilot-hud-panel ${flashSuggestion ? 'suggestions-flash-active' : ''}`}>
-          <div className="panel-header" style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <div>
-              <h2>Sales Copilot HUD</h2>
-              <span className="hud-subtitle">PAS/EVC Tactical Guidance</span>
+        <section className={`copilot-hud-panel ${flashSuggestion ? 'suggestions-flash-active' : ''}`} style={{ display: 'flex', flexDirection: 'column', height: '100%', gap: '15px' }}>
+          
+          {/* Top Window: Call Milestones Checklist */}
+          <div className="hud-checklist-container">
+            <div className="checklist-header">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                <span className="checklist-title">Call Checklist</span>
+                <span className="playbook-badge">{playbook.toUpperCase()}</span>
+              </div>
+              
+              {(() => {
+                const total = checklistItems.length;
+                const completed = checklistItems.filter(i => i.completed).length;
+                const percentage = total > 0 ? Math.round((completed / total) * 100) : 0;
+                return (
+                  <div className="checklist-progress-wrapper">
+                    <div className="checklist-progress-bar">
+                      <div className="checklist-progress-fill" style={{ width: `${percentage}%` }}></div>
+                    </div>
+                    <span className="checklist-progress-text">{completed}/{total} Completed ({percentage}%)</span>
+                  </div>
+                );
+              })()}
             </div>
-            <button className="btn-secondary" onClick={handleDownloadSuggestions} style={{ height: 'fit-content', alignSelf: 'center', padding: '6px 12px', fontSize: '12px' }}>⬇ Download Log</button>
+            
+            <div className="checklist-items-list">
+              {checklistItems.map(item => (
+                <div 
+                  key={item.id} 
+                  className={`checklist-item ${item.completed ? 'completed' : ''}`}
+                  onClick={() => {
+                    setChecklistItems(prev => prev.map(cli => 
+                      cli.id === item.id ? { ...cli, completed: !cli.completed } : cli
+                    ));
+                  }}
+                >
+                  <div className="checklist-checkbox">
+                    {item.completed && <span className="checkmark-icon">✓</span>}
+                  </div>
+                  <div className="checklist-item-details">
+                    <span className="checklist-item-title">{item.title}</span>
+                    <span className="checklist-item-desc">{item.description}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
 
-          <div className="hud-suggestions-scroll">
-            {embedder && focusQueue.length > 0 && (
-              <div className="semantic-matcher-status">
-                <div className="semantic-pulse"></div>
-                Matcher Active {matchScore > 0 && `(Score: ${matchScore.toFixed(2)})`}
-              </div>
-            )}
+          {/* Bottom Window: Dynamic Cues Suggestions */}
+          <div 
+            className="hud-suggestions-scroll"
+            style={{ position: 'relative', display: 'flex', flexDirection: 'column', flexGrow: 1 }}
+          >
 
             {/* Background Canvas: watermark state showing radar monitoring or small talk */}
             {(() => {
@@ -1115,57 +2357,120 @@ export default function App() {
               if (focusQueue.length === 0) return null;
 
               return (
-                <div className="suggestions-timeline-container">
-                  {(() => {
-                    const visibleCards = focusQueue.slice(-3);
-                    return visibleCards.map((card, idx) => {
-                      const total = visibleCards.length;
-                      let positionClass = "";
-                      if (total === 1) {
-                        positionClass = "card-current";
-                      } else if (total === 2) {
-                        if (idx === 1) positionClass = "card-current";
-                        if (idx === 0) positionClass = "card-previous";
-                      } else if (total === 3) {
-                        if (idx === 2) positionClass = "card-current";
-                        if (idx === 1) positionClass = "card-previous";
-                        if (idx === 0) positionClass = "card-exiting";
-                      }
-                      
-                      const isCompleted = completedCardIds.has(card.id);
-                      const isActive = positionClass === "card-current" && !isCompleted;
-                      const globalIndex = focusQueue.indexOf(card);
+                <div 
+                  ref={suggestionsContainerRef}
+                  className="suggestions-timeline-container"
+                  onScroll={handleSuggestionsScroll}
+                >
+                  {focusQueue.map((card, idx) => {
+                    const isFocused = card.id === focusedCardId;
+                    const isCompleted = completedCardIds.has(card.id);
+                    
+                    // Dynamic scaling variables to prevent fixed height overflow
+                    const N = card.bullets ? card.bullets.length : 0;
+                    const responseLen = card.exactResponse ? card.exactResponse.length : 0;
+                    
+                    let bulletFontSize = '13px';
+                    let responseFontSize = '12px';
+                    let bulletGap = '8px';
+                    let cardPaddingTopBottom = '14px';
+                    let exactResponseMarginTop = '10px';
+                    let exactResponsePadding = '8px 10px';
+                    
+                    if (N >= 5 || (N >= 4 && responseLen > 100)) {
+                      bulletFontSize = '12px';
+                      responseFontSize = '11.5px';
+                      bulletGap = '5px';
+                      cardPaddingTopBottom = '10px';
+                      exactResponseMarginTop = '6px';
+                      exactResponsePadding = '6px 8px';
+                    } else if (N >= 3 || responseLen > 120) {
+                      bulletFontSize = '12.5px';
+                      responseFontSize = '12px';
+                      bulletGap = '6px';
+                      cardPaddingTopBottom = '12px';
+                      exactResponseMarginTop = '8px';
+                      exactResponsePadding = '6px 8px';
+                    }
 
-                      return (
-                        <div 
-                          key={card.id} 
-                          id={isActive ? 'active-cue-card' : undefined}
-                          className={`timeline-cue-item ${positionClass} ${isCompleted ? 'completed' : ''} ${isActive ? 'active-cue' : ''}`}
-                        >
-                          <div className="timeline-cue-content">
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', gap: '8px' }}>
-                              <span className="timeline-cue-number">
-                                {isCompleted ? 'Completed ✓' : `Cue #${globalIndex + 1}`}
+                    return (
+                      <div 
+                        key={card.id} 
+                        id={`timeline-card-${card.id}`}
+                        className={`timeline-cue-item ${isFocused ? 'focused' : ''} ${isCompleted ? 'completed' : ''}`}
+                        style={{ padding: `${cardPaddingTopBottom} 18px` }}
+                      >
+                        <div className="timeline-cue-content">
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', gap: '8px', borderBottom: '1px solid rgba(255, 255, 255, 0.05)', paddingBottom: '6px' }}>
+                            <span className="timeline-cue-number" style={{ fontSize: '10px', color: isCompleted ? 'var(--accent-emerald)' : 'rgba(255, 255, 255, 0.4)', fontWeight: 'bold', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                              Card {idx + 1}
+                            </span>
+                            {card.searchQuery && (
+                              <span className="timeline-cue-query-badge" style={{ fontSize: '10px', color: isCompleted ? 'var(--accent-emerald)' : '#c084fc', opacity: 0.8, textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap', maxWidth: '180px' }} title={card.searchQuery}>
+                                {card.searchQuery}
                               </span>
-                              {card.category && (
-                                <span className="timeline-cue-category-badge" style={{ fontSize: '10px', background: 'rgba(59, 130, 246, 0.2)', color: '#60a5fa', padding: '2px 8px', borderRadius: '12px', border: '1px solid rgba(59, 130, 246, 0.3)', whiteSpace: 'nowrap' }}>
-                                  {card.category}
-                                </span>
-                              )}
-                            </div>
-                            <h4 className="timeline-cue-instruction">
-                              {card.directionText}
-                            </h4>
-                            {card.singlePhrase && (
-                              <p className="timeline-cue-phrase">
-                                “{card.singlePhrase}”
-                              </p>
                             )}
                           </div>
+                          
+                          <div className="card-bullets-list" style={{ display: 'flex', flexDirection: 'column', gap: bulletGap, marginTop: '6px' }}>
+                            {card.bullets && card.bullets.map((bullet) => (
+                              <div 
+                                key={bullet.id} 
+                                className={`bullet-item ${bullet.completed ? 'completed' : ''}`}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '8px',
+                                  transition: 'all 0.3s ease'
+                                }}
+                              >
+                                {bullet.tag && (
+                                  <span 
+                                    className="bullet-tag-badge" 
+                                    style={{
+                                      fontSize: '9px',
+                                      fontWeight: 'bold',
+                                      background: bullet.completed ? 'rgba(16, 185, 129, 0.15)' : 'rgba(168, 85, 247, 0.15)',
+                                      color: bullet.completed ? '#34d399' : '#c084fc',
+                                      border: bullet.completed ? '1px solid rgba(16, 185, 129, 0.25)' : '1px solid rgba(168, 85, 247, 0.25)',
+                                      padding: '1px 6px',
+                                      borderRadius: '4px',
+                                      textTransform: 'uppercase',
+                                      letterSpacing: '0.5px',
+                                      whiteSpace: 'nowrap'
+                                    }}
+                                  >
+                                    {bullet.tag}
+                                  </span>
+                                )}
+                                <span className="timeline-cue-instruction" style={{ fontSize: bulletFontSize, fontWeight: '500', color: bullet.completed ? 'var(--accent-emerald)' : '#fff', flex: 1 }}>
+                                  {bullet.directionText}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+
+                          {card.exactResponse && (
+                            <div 
+                              className="card-exact-response-speech"
+                              style={{
+                                marginTop: exactResponseMarginTop,
+                                padding: exactResponsePadding,
+                                background: isCompleted ? 'rgba(16, 185, 129, 0.05)' : 'rgba(168, 85, 247, 0.05)',
+                                borderLeft: isCompleted ? '3px solid var(--accent-emerald)' : '3px solid var(--accent-purple)',
+                                borderRadius: '0 4px 4px 0',
+                                transition: 'all 0.3s ease'
+                              }}
+                            >
+                              <p className="timeline-cue-phrase" style={{ margin: 0, fontStyle: 'italic', fontSize: responseFontSize, color: isCompleted ? 'var(--accent-emerald)' : '#fff', lineHeight: '1.4' }}>
+                                “{card.exactResponse}”
+                              </p>
+                            </div>
+                          )}
                         </div>
-                      );
-                    });
-                  })()}
+                      </div>
+                    );
+                  })}
                   <div ref={suggestionsEndRef} style={{ height: '0', overflow: 'hidden' }} />
                 </div>
               );
