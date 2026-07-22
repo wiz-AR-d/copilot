@@ -3,6 +3,9 @@ import { pipeline, env } from '@xenova/transformers';
 import { supabase } from './supabase';
 import './App.css';
 
+// Production configuration: Change this URL to your hosted domain (e.g., https://app.closeiq.in) when deploying
+const DASHBOARD_URL = 'http://localhost:5174';
+
 // Disable loading local models since we are fetching from huggingface
 env.allowLocalModels = false;
 env.backends.onnx.wasm.proxy = false;
@@ -121,8 +124,13 @@ export default function App() {
   };
 
   const [user, setUser] = useState(() => loadState('cluely_user', null));
+  const [currentSession, setCurrentSession] = useState(null);
   const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [isSignUp, setIsSignUp] = useState(false);
+  const [signUpSubmitted, setSignUpSubmitted] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [loginSuccess, setLoginSuccess] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [playbookSubmenuOpen, setPlaybookSubmenuOpen] = useState(false);
@@ -134,8 +142,32 @@ export default function App() {
   ];
 
   useEffect(() => {
-    // Listen to Supabase Auth session changes
+    // 1. Initial sync load from chrome.storage.local on mount
+    chrome.storage.local.get(['closeiq_session'], (result) => {
+      const extSession = result.closeiq_session;
+      if (extSession) {
+        supabase.auth.getSession().then(({ data: { session } }) => {
+          if (session?.access_token !== extSession?.access_token) {
+            supabase.auth.setSession({
+              access_token: extSession.access_token,
+              refresh_token: extSession.refresh_token
+            });
+          }
+        });
+      }
+    });
+
+    // 2. Listen to Supabase Auth session changes and update state & chrome.storage.local
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      setCurrentSession(session);
+      
+      // Save session to chrome.storage.local to sync with web dashboard
+      chrome.storage.local.get(['closeiq_session'], (result) => {
+        if (result.closeiq_session?.access_token !== session?.access_token) {
+          chrome.storage.local.set({ closeiq_session: session });
+        }
+      });
+
       if (session?.user) {
         const email = session.user.email;
         const domain = email ? email.split('@')[1] : '';
@@ -149,24 +181,47 @@ export default function App() {
         };
         setUser(userData);
         saveState('cluely_user', userData);
+      } else {
+        setUser(null);
+        saveState('cluely_user', null);
       }
     });
 
+    // 3. Listen to external changes from chrome.storage.local (sent by the content script)
+    const handleStorageChange = (changes, areaName) => {
+      if (areaName === 'local' && changes.closeiq_session) {
+        const newSession = changes.closeiq_session.newValue;
+        supabase.auth.getSession().then(({ data: { session } }) => {
+          if (session?.access_token !== newSession?.access_token) {
+            console.log("[CloseIQ Extension] Syncing auth session from web tab");
+            if (newSession) {
+              supabase.auth.setSession({
+                access_token: newSession.access_token,
+                refresh_token: newSession.refresh_token
+              });
+            } else {
+              supabase.auth.signOut();
+              setUser(null);
+              saveState('cluely_user', null);
+            }
+          }
+        });
+      }
+    };
+    chrome.storage.onChanged.addListener(handleStorageChange);
+
     return () => {
       authListener?.subscription?.unsubscribe();
+      chrome.storage.onChanged.removeListener(handleStorageChange);
     };
   }, []);
 
   const handleWorkEmailLogin = async (e) => {
     e.preventDefault();
     setLoginError('');
-    const trimmed = loginEmail.trim().toLowerCase();
-    
-    if (!trimmed || !trimmed.includes('@') || !trimmed.includes('.')) {
-      setLoginError('Please enter a valid email address.');
-      return;
-    }
+    setLoginSuccess('');
 
+    const trimmed = loginEmail.trim().toLowerCase();
     const parts = trimmed.split('@');
     if (parts.length !== 2 || !parts[0] || !parts[1]) {
       setLoginError('Please enter a valid email address.');
@@ -179,36 +234,55 @@ export default function App() {
       return;
     }
 
+    if (!loginPassword) {
+      setLoginError('Please enter a password.');
+      return;
+    }
+
     setLoginLoading(true);
     try {
       const companyRaw = domain.split('.')[0];
       const formattedCompany = companyRaw.charAt(0).toUpperCase() + companyRaw.slice(1);
       
-      // Send Magic Link OTP via Supabase Auth
-      const { error } = await supabase.auth.signInWithOtp({
-        email: trimmed,
-        options: {
-          data: {
-            company: formattedCompany,
-            domain: domain
+      if (isSignUp) {
+        const { data, error } = await supabase.auth.signUp({
+          email: trimmed,
+          password: loginPassword,
+          options: {
+            data: { company: formattedCompany, domain: domain }
           }
+        });
+        if (error) {
+          setLoginError(error.message);
+        } else {
+          setSignUpSubmitted(true);
         }
-      });
+      } else {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: trimmed,
+          password: loginPassword
+        });
 
-      if (error) {
-        console.warn("Supabase Auth notice:", error.message);
+        if (error) {
+          if (error.message?.toLowerCase().includes('email not confirmed')) {
+            setLoginError('Your email is not confirmed yet. Please check your inbox and click the verification link, then log in.');
+          } else {
+            setLoginError(error.message);
+          }
+        } else {
+          const userData = {
+            email: trimmed,
+            domain,
+            company: formattedCompany,
+            initials: trimmed.charAt(0).toUpperCase()
+          };
+          setUser(userData);
+          saveState('cluely_user', userData);
+        }
       }
-
-      const userData = {
-        email: trimmed,
-        domain,
-        company: formattedCompany,
-        initials: trimmed.charAt(0).toUpperCase()
-      };
-      setUser(userData);
-      saveState('cluely_user', userData);
     } catch (err) {
       console.warn("Authentication error:", err);
+      setLoginError(err.message || 'Authentication error.');
     } finally {
       setLoginLoading(false);
     }
@@ -1421,7 +1495,18 @@ export default function App() {
         <header className="extension-header" style={{ padding: '10px 14px', background: bgHeader, borderBottom: `1px solid ${borderCol}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div className="logo-section" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <div className="logo-pulse" style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#059669' }}></div>
-            <span className="brand-logo" style={{ fontSize: '13px', fontWeight: 'bold', color: textBrand }}>CLUELY</span>
+            <a 
+              href={
+                currentSession?.access_token && currentSession?.refresh_token
+                  ? `${DASHBOARD_URL}/#access_token=${currentSession.access_token}&refresh_token=${currentSession.refresh_token}`
+                  : DASHBOARD_URL
+              } 
+              target="_blank" 
+              rel="noopener noreferrer" 
+              style={{ textDecoration: 'none' }}
+            >
+              <span className="brand-logo" style={{ fontSize: '13px', fontWeight: 'bold', color: textBrand }}>CloseIQ</span>
+            </a>
             {user && (
               <span className="brand-sub" style={{ fontSize: '9px', background: 'rgba(124,58,237,0.1)', color: '#7c3aed', padding: '1px 5px', borderRadius: '4px', border: '1px solid rgba(124,58,237,0.2)' }}>
                 {sidepanelTab === 'hud' ? 'HUD' : 'LIVE FEED'}
@@ -1665,86 +1750,168 @@ export default function App() {
                 boxSizing: 'border-box'
               }}
             >
-              {/* Branding Icon */}
-              <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '14px' }}>
-                <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: 'linear-gradient(135deg, #7c3aed, #4f46e5)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 14px rgba(124,58,237,0.35)' }}>
-                  <span style={{ fontSize: '22px' }}>🔒</span>
-                </div>
-              </div>
-
-              <h2 style={{ margin: '0 0 6px 0', fontSize: '16px', fontWeight: 'bold', color: isDark ? '#f8fafc' : '#0f172a', textAlign: 'center' }}>
-                Work Email Login
-              </h2>
-              <p style={{ margin: '0 0 18px 0', fontSize: '11px', color: isDark ? '#a1a1aa' : '#64748b', textAlign: 'center', lineHeight: '1.4' }}>
-                Sign in with your corporate work email to access real-time AI negotiation & objection cues.
-              </p>
-
-              <form onSubmit={handleWorkEmailLogin} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '10px', fontWeight: 'bold', color: isDark ? '#cbd5e1' : '#475569', marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                    Corporate Work Email
-                  </label>
-                  <input
-                    type="email"
-                    placeholder="you@company.com"
-                    value={loginEmail}
-                    onChange={(e) => {
-                      setLoginEmail(e.target.value);
-                      if (loginError) setLoginError('');
+              {signUpSubmitted ? (
+                <div style={{ textAlign: 'center', padding: '10px 0' }}>
+                  <div style={{ fontSize: '36px', marginBottom: '12px' }}>✉️</div>
+                  <h2 style={{ margin: '0 0 8px 0', fontSize: '16px', fontWeight: 'bold', color: isDark ? '#f8fafc' : '#0f172a' }}>
+                    Verify Your Email
+                  </h2>
+                  <p style={{ margin: '0 0 16px 0', fontSize: '11px', color: isDark ? '#a1a1aa' : '#64748b', lineHeight: '1.5' }}>
+                    We sent a confirmation link to <strong style={{ color: isDark ? '#f8fafc' : '#0f172a' }}>{loginEmail}</strong>. Please click the link in your email to activate your account.
+                  </p>
+                  <button
+                    onClick={() => {
+                      setSignUpSubmitted(false);
+                      setIsSignUp(false);
                     }}
-                    required
                     style={{
                       width: '100%',
-                      padding: '10px 12px',
+                      padding: '10px',
                       fontSize: '12px',
+                      fontWeight: 'bold',
                       borderRadius: '8px',
-                      border: `1.5px solid ${loginError ? '#ef4444' : (isDark ? '#3f3f46' : '#cbd5e1')}`,
-                      background: isDark ? '#09090b' : '#f8fafc',
-                      color: isDark ? '#f8fafc' : '#0f172a',
-                      outline: 'none',
-                      boxSizing: 'border-box',
-                      transition: 'all 0.2s ease'
-                    }}
-                  />
-                </div>
-
-                {loginError && (
-                  <div
-                    style={{
-                      padding: '8px 10px',
-                      borderRadius: '6px',
-                      background: 'rgba(239, 68, 68, 0.1)',
-                      border: '1px solid rgba(239, 68, 68, 0.3)',
-                      color: '#ef4444',
-                      fontSize: '10.5px',
-                      lineHeight: '1.4'
+                      border: 'none',
+                      background: 'linear-gradient(135deg, #7c3aed, #4f46e5)',
+                      color: '#ffffff',
+                      cursor: 'pointer'
                     }}
                   >
-                    ⚠️ {loginError}
+                    Back to Sign In →
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {/* Branding Icon */}
+                  <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '14px' }}>
+                    <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: 'linear-gradient(135deg, #7c3aed, #4f46e5)', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 4px 14px rgba(124,58,237,0.35)' }}>
+                      <span style={{ fontSize: '22px' }}>🔒</span>
+                    </div>
                   </div>
-                )}
 
-                <button
-                  type="submit"
-                  disabled={loginLoading}
-                  style={{
-                    width: '100%',
-                    padding: '11px',
-                    fontSize: '12px',
-                    fontWeight: 'bold',
-                    borderRadius: '8px',
-                    border: 'none',
-                    background: 'linear-gradient(135deg, #7c3aed, #4f46e5)',
-                    color: '#ffffff',
-                    cursor: loginLoading ? 'wait' : 'pointer',
-                    boxShadow: '0 4px 12px rgba(124,58,237,0.25)',
-                    transition: 'all 0.2s ease',
-                    marginTop: '4px'
-                  }}
-                >
-                  {loginLoading ? 'Verifying Work Domain...' : 'Sign In with Work Email →'}
-                </button>
-              </form>
+                  <h2 style={{ margin: '0 0 6px 0', fontSize: '16px', fontWeight: 'bold', color: isDark ? '#f8fafc' : '#0f172a', textAlign: 'center' }}>
+                    {isSignUp ? 'Create an Account' : 'Work Email Login'}
+                  </h2>
+                  <p style={{ margin: '0 0 18px 0', fontSize: '11px', color: isDark ? '#a1a1aa' : '#64748b', textAlign: 'center', lineHeight: '1.4' }}>
+                    {isSignUp ? 'Sign up with your corporate work email to access CloseIQ.' : 'Sign in with your corporate work email to access real-time AI negotiation & objection cues.'}
+                  </p>
+
+                  <form onSubmit={handleWorkEmailLogin} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 'bold', color: isDark ? '#cbd5e1' : '#475569', marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                        Corporate Work Email
+                      </label>
+                      <input
+                        type="email"
+                        placeholder="you@company.com"
+                        value={loginEmail}
+                        onChange={(e) => {
+                          setLoginEmail(e.target.value);
+                          if (loginError) setLoginError('');
+                        }}
+                        required
+                        style={{
+                          width: '100%',
+                          padding: '10px 12px',
+                          fontSize: '12px',
+                          borderRadius: '8px',
+                          border: `1.5px solid ${loginError ? '#ef4444' : (isDark ? '#3f3f46' : '#cbd5e1')}`,
+                          background: isDark ? '#09090b' : '#f8fafc',
+                          color: isDark ? '#f8fafc' : '#0f172a',
+                          outline: 'none',
+                          boxSizing: 'border-box',
+                          transition: 'all 0.2s ease'
+                        }}
+                      />
+                    </div>
+
+                    <div>
+                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 'bold', color: isDark ? '#cbd5e1' : '#475569', marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                        Password
+                      </label>
+                      <input
+                        type="password"
+                        placeholder="••••••••"
+                        value={loginPassword}
+                        onChange={(e) => {
+                          setLoginPassword(e.target.value);
+                          if (loginError) setLoginError('');
+                        }}
+                        required
+                        style={{
+                          width: '100%',
+                          padding: '10px 12px',
+                          fontSize: '12px',
+                          borderRadius: '8px',
+                          border: `1.5px solid ${loginError ? '#ef4444' : (isDark ? '#3f3f46' : '#cbd5e1')}`,
+                          background: isDark ? '#09090b' : '#f8fafc',
+                          color: isDark ? '#f8fafc' : '#0f172a',
+                          outline: 'none',
+                          boxSizing: 'border-box',
+                          transition: 'all 0.2s ease'
+                        }}
+                      />
+                    </div>
+
+                    {loginError && (
+                      <div
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: '6px',
+                          background: 'rgba(239, 68, 68, 0.1)',
+                          border: '1px solid rgba(239, 68, 68, 0.3)',
+                          color: '#ef4444',
+                          fontSize: '10.5px',
+                          lineHeight: '1.4'
+                        }}
+                      >
+                        ⚠️ {loginError}
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={loginLoading}
+                      style={{
+                        width: '100%',
+                        padding: '11px',
+                        fontSize: '12px',
+                        fontWeight: 'bold',
+                        borderRadius: '8px',
+                        border: 'none',
+                        background: 'linear-gradient(135deg, #7c3aed, #4f46e5)',
+                        color: '#ffffff',
+                        cursor: loginLoading ? 'wait' : 'pointer',
+                        boxShadow: '0 4px 12px rgba(124,58,237,0.25)',
+                        transition: 'all 0.2s ease',
+                        marginTop: '4px'
+                      }}
+                    >
+                      {loginLoading ? 'Processing...' : (isSignUp ? 'Sign Up →' : 'Sign In →')}
+                    </button>
+
+                    <div style={{ textAlign: 'center', marginTop: '4px' }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsSignUp(!isSignUp);
+                          setLoginError('');
+                          setLoginSuccess('');
+                        }}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: isDark ? '#a1a1aa' : '#64748b',
+                          fontSize: '11px',
+                          cursor: 'pointer',
+                          textDecoration: 'underline'
+                        }}
+                      >
+                        {isSignUp ? 'Already have an account? Sign In' : 'Need an account? Sign Up'}
+                      </button>
+                    </div>
+                  </form>
+                </>
+              )}
 
               <div style={{ marginTop: '16px', textAlign: 'center', fontSize: '9.5px', color: isDark ? '#71717a' : '#94a3b8' }}>
                 Note: Personal webmail domains (Gmail, Yahoo, etc.) are restricted.
