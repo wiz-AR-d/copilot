@@ -6,12 +6,22 @@ import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
 import { TranscriptAggregator } from "../transcript-aggregator/Aggregator.js";
-import { EventDetector, CATEGORY_MAP, CORE_SALES_KEYWORDS } from "../event-detector/detector.js";
+import { EventDetector, CORE_SALES_KEYWORDS } from "../event-detector/detector.js";
 import { pipeline } from "@xenova/transformers";
 import { queryRAG, calculateRelevance, cosineSimilarity, getEmbedding } from "./rag.js";
+import { createClient } from "@supabase/supabase-js";
+import multer from "multer";
+import { extractTextFromFile } from "./utils/file_parser.js";
+import { extractPlaybookRules } from "./utils/gemini_extractor.js";
+import { createParentChildChunks } from "./utils/rag_chunker.js";
+import { addChunk } from "./rag.js";
 
 // Load environment variables
 dotenv.config();
+
+const supabaseUrl = process.env.SUPABASE_URL || 'https://dyftqmckalsdfqhckual.supabase.co';
+const supabaseKey = process.env.SUPABASE_ANON_KEY || 'sb_publishable_yTntMzKimTyBxhqIL2iHJg_ECzr-GNC';
+const supabase = createClient(supabaseUrl, supabaseKey);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,6 +35,154 @@ const PORT = process.env.PORT || 3000;
 // Serve public directory
 app.use(express.static(path.join(__dirname, "public")));
 
+// Set up file upload middleware (in-memory)
+const upload = multer({ storage: multer.memoryStorage() });
+
+// --- FILE PARSING API ---
+app.post("/api/ingest/extract", upload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: "No file uploaded" });
+    }
+
+    console.log(`[API] Received file for extraction: ${req.file.originalname} (${req.file.mimetype})`);
+    
+    const extractedText = await extractTextFromFile(req.file.buffer, req.file.mimetype, req.file.originalname);
+    
+    return res.json({
+      success: true,
+      filename: req.file.originalname,
+      characterCount: extractedText.length,
+      text: extractedText
+    });
+  } catch (error) {
+    console.error(`[API] File extraction failed:`, error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// --- PLAYBOOK INGESTION API (Pipeline A) ---
+app.post("/api/ingest/playbook", upload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: "No file uploaded" });
+    const playbookId = req.body.playbook_id;
+    const playbookName = req.body.playbook_name;
+
+    if (!playbookId && !playbookName) {
+      return res.status(400).json({ error: "Must provide playbook_id to append, or playbook_name to create new." });
+    }
+
+    console.log(`[API] Processing Playbook: ${req.file.originalname}`);
+    const text = await extractTextFromFile(req.file.buffer, req.file.mimetype, req.file.originalname);
+    
+    console.log(`[API] Extracting rules via Gemini...`);
+    const aiData = await extractPlaybookRules(text);
+
+    let activePlaybookId = playbookId;
+
+    if (!activePlaybookId) {
+      // Create new playbook
+      const { data: newPb, error: pbErr } = await supabase.from('playbooks').insert({
+        name: playbookName,
+        guidelines: `Auto-generated playbook for ${playbookName}`
+      }).select().single();
+      
+      if (pbErr) throw pbErr;
+      activePlaybookId = newPb.id;
+    }
+
+    // Insert checklist steps
+    let startStep = 1;
+    if (playbookId) {
+       const { data: existingSteps } = await supabase.from('playbook_checklists').select('step_order').eq('playbook_id', activePlaybookId).order('step_order', { ascending: false }).limit(1);
+       if (existingSteps && existingSteps.length > 0) startStep = existingSteps[0].step_order + 1;
+    }
+    
+    const checklistInserts = aiData.checklist_steps.map((step, idx) => ({
+      playbook_id: activePlaybookId,
+      step_order: startStep + idx,
+      step_name: step,
+      description: null
+    }));
+    
+    if (checklistInserts.length > 0) await supabase.from('playbook_checklists').insert(checklistInserts);
+
+    // Insert categories
+    const categoryInserts = aiData.category_rules.map(rule => {
+       const catCode = rule.category_code === 'CUSTOM' ? (rule.custom_category_name ? rule.custom_category_name.toUpperCase().replace(/\s+/g, '_') : 'CUSTOM_RULE') : rule.category_code;
+       return {
+         playbook_id: activePlaybookId,
+         category_code: catCode,
+         behavior: 'guideline',
+         guideline_text: rule.guideline_text,
+         label: rule.category_code === 'CUSTOM' ? rule.custom_category_name : catCode,
+         description: rule.category_code === 'CUSTOM' ? rule.custom_category_description : null
+       };
+    });
+    
+    if (categoryInserts.length > 0) await supabase.from('category_behaviors').insert(categoryInserts);
+
+    // Insert keywords
+    const keywordInserts = aiData.keyword_bypasses.map(rule => ({
+      playbook_id: activePlaybookId,
+      keyword: rule.keyword,
+      behavior: 'guideline',
+      guideline_text: rule.guideline_text
+    }));
+    
+    if (keywordInserts.length > 0) await supabase.from('keyword_bypasses').insert(keywordInserts);
+
+    return res.json({
+      success: true,
+      playbook_id: activePlaybookId,
+      extracted_data: aiData
+    });
+  } catch (error) {
+    console.error(`[API] Playbook ingestion failed:`, error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// --- RAG KNOWLEDGE INGESTION API (Pipeline B) ---
+app.post("/api/ingest/rag", upload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: "No file uploaded" });
+    const playbook = req.body.playbook;
+
+    if (!playbook) {
+      return res.status(400).json({ error: "Must provide a playbook string to associate these chunks with." });
+    }
+
+    console.log(`[API] Processing RAG Ingestion: ${req.file.originalname}`);
+    const text = await extractTextFromFile(req.file.buffer, req.file.mimetype, req.file.originalname);
+    
+    console.log(`[API] Splitting into Parent-Child chunks...`);
+    const chunks = createParentChildChunks(text);
+    console.log(`[API] Generated ${chunks.length} child chunks.`);
+
+    console.log(`[API] Generating Embeddings and pushing to Vector DB...`);
+    // Insert all chunks concurrently
+    const insertPromises = chunks.map(chunk => 
+      addChunk(chunk.child_text, {
+        parent_text: chunk.parent_text,
+        playbook: playbook,
+        source: req.file.originalname
+      })
+    );
+    
+    await Promise.all(insertPromises);
+
+    return res.json({
+      success: true,
+      playbook: playbook,
+      chunksInserted: chunks.length
+    });
+  } catch (error) {
+    console.error(`[API] RAG ingestion failed:`, error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 // Check API Keys
 if (!process.env.DEEPGRAM_API_KEY) {
   console.warn("WARNING: DEEPGRAM_API_KEY is not defined.");
@@ -33,32 +191,7 @@ if (!process.env.GROQ_API_KEY) {
   console.warn("WARNING: GROQ_API_KEY is not defined. AI suggestions will fail.");
 }
 
-import fs from "fs";
-
-// Playbook, Category, and Keyword Bypass configurations loaded dynamically from shared configuration folder
-const PLAYBOOKS = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../event-detector/config/playbooks.json"), "utf8"));
-const categoriesConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../event-detector/config/categories.json"), "utf8"));
-const keywordBypasses = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../event-detector/config/keyword_bypasses.json"), "utf8"));
-
-// Category behavior configuration helpers
-const getCategoryBehavior = (catKey, playbookId) => {
-  const config = categoriesConfig[catKey];
-  if (!config) return "ai";
-  if (config.behavior && typeof config.behavior === "object") {
-    return config.behavior[playbookId] || config.behavior.default || "ai";
-  }
-  return config.behavior || "ai";
-};
-
-const getCategoryGuidelineText = (catKey, playbookId) => {
-  const config = categoriesConfig[catKey];
-  if (!config) return null;
-  if (config.guidelineText && typeof config.guidelineText === "object") {
-    return config.guidelineText[playbookId] || config.guidelineText.default || null;
-  }
-  return config.guidelineText || null;
-};
-
+// Static configuration removed - now fetched dynamically from Supabase per connection
 
 
 async function fetchTavilySearch(query) {
@@ -214,7 +347,27 @@ function mapEmotionLabel(rawLabel) {
 }
 
 wss.on("connection", async (ws, req) => {
-  console.log("New client connected to proxy server.");
+  console.log("New client connected to proxy server. Authenticating...");
+
+  // Parse query parameters
+  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  const token = url.searchParams.get("token");
+
+  if (!token) {
+    console.error("Connection rejected: No token provided");
+    ws.close(1008, "Authentication token required");
+    return;
+  }
+
+  // Verify token with Supabase
+  const { data: { user }, error } = await supabase.auth.getUser(token);
+  if (error || !user) {
+    console.error("Connection rejected: Invalid token -", error?.message);
+    ws.close(1008, "Invalid authentication token");
+    return;
+  }
+  
+  console.log(`User authenticated successfully: ${user.id}`);
 
   // Session State
   let conversationHistory = []; // Array of { role: "Rep" | "Customer", text: string }
@@ -227,16 +380,25 @@ wss.on("connection", async (ws, req) => {
 
   // No cooldown active (using paid key)
 
-  // Parse query parameters
-  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const model = url.searchParams.get("model") || "nova-3";
   const language = url.searchParams.get("language") || "en-US";
   const smartFormat = url.searchParams.get("smart_format") !== "false";
   const interimResults = url.searchParams.get("interim_results") !== "false";
-  const playbook = url.searchParams.get("playbook") || "saas";
+  const playbookName = url.searchParams.get("playbook") || "saas";
 
-  // Build the dynamic prompt based on the chosen playbook
-  const chosenPlaybook = PLAYBOOKS[playbook] || PLAYBOOKS.general;
+  console.log(`[Database] Fetching live config for playbook: ${playbookName}`);
+  const { data: playbookRow, error: pbError } = await supabase.from('playbooks').select('*').eq('name', playbookName).single();
+  if (pbError || !playbookRow) {
+    console.error(`[Database] Playbook '${playbookName}' not found. Disconnecting. Error:`, pbError?.message);
+    ws.close(1008, "Invalid playbook configuration");
+    return;
+  }
+  
+  const { data: categoryRows } = await supabase.from('category_behaviors').select('*').eq('playbook_id', playbookRow.id);
+  const { data: keywordRows } = await supabase.from('keyword_bypasses').select('*').eq('playbook_id', playbookRow.id);
+  
+  const dbCategories = categoryRows || [];
+  const dbKeywords = keywordRows || [];
 
   // Create Deepgram client
   const deepgram = new DeepgramClient({ apiKey: process.env.DEEPGRAM_API_KEY });
@@ -292,10 +454,11 @@ wss.on("connection", async (ws, req) => {
     let matchedKeywordGuidelines = [];
 
     // 0. UNIFIED KEYWORD SCANNER (Case-Insensitive Bypass Zero-Shot NLI & Guideline Accumulator)
-    const playbookBypasses = keywordBypasses[playbook] || [];
+    const playbookBypasses = dbKeywords || [];
     const lowerText = utt.text.toLowerCase();
 
     const matchedBypassKeywords = new Set();
+    let reflexOutput = null;
 
     for (const b of playbookBypasses) {
       const kws = b.keywords || [b.keyword];
@@ -304,10 +467,35 @@ wss.on("connection", async (ws, req) => {
         for (const kw of matchingKeywords) {
           matchedBypassKeywords.add(kw.toLowerCase());
         }
-        if (b.behavior === "guideline" && b.guidelineText) {
+        
+        // Handle 4 routing behaviors
+        if (b.behavior === "exact_output" && b.guidelineText) {
+          reflexOutput = b.guidelineText;
+          break; // Stop scanning if we hit an exact output, it overrides everything
+        } else if (b.behavior === "exact_output_plus_ai" && b.guidelineText) {
+          console.log(`[EventDetector] Reflex Plus AI triggered for keyword bypass.`);
+          if (ws.readyState === ws.OPEN) {
+             ws.send(JSON.stringify({
+                type: "ai_suggestion",
+                data: { text: b.guidelineText, timestamp: Date.now(), isReflex: true }
+             }));
+          }
+        } else if (b.behavior === "guideline" && b.guidelineText) {
           matchedKeywordGuidelines.push(b.guidelineText);
         }
+        // If behavior === "ai", it's added to matchedBypassKeywords above (bypassing small-talk), but no guideline is pushed.
       }
+    }
+
+    if (reflexOutput) {
+       console.log(`[EventDetector] Reflex/Exact Output triggered for keyword bypass.`);
+       if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({
+             type: "ai_suggestion",
+             data: { text: reflexOutput, timestamp: Date.now(), isReflex: true }
+          }));
+       }
+       return; // Completely bypass LLM 1 and LLM 2
     }
 
     // Active core safeguards (excluding dynamically overridden keywords)
@@ -321,11 +509,10 @@ wss.on("connection", async (ws, req) => {
       try {
         // Run EventDetector
         const detector = new EventDetector({
-          playbook: playbook,
+          playbook: playbookRow,
+          categories: dbCategories,
+          keywords: dbKeywords,
           groqApiKey
-          // Preserved options for friend's local test config:
-          // ollamaUrl: 'http://localhost:11434',
-          // modelName: 'gemma4:e4b' // 'llama3.1:8b'
         });
 
         console.log(`[EventDetector] Running on ${currentRole} utterance: "${utt.text}"`);
@@ -366,7 +553,8 @@ wss.on("connection", async (ws, req) => {
         }).join("\n");
 
         const activeIntentCategories = detectResult.intents.map(i => {
-          const friendlyName = CATEGORY_MAP[i.cat] || i.cat;
+          const catRow = dbCategories.find(c => c.category_code === i.cat);
+          const friendlyName = catRow && (catRow.label || catRow.description) ? (catRow.label || catRow.description) : i.cat;
           return `${friendlyName}${i.entity ? ` (${i.entity})` : ''}`;
         }).join(", ");
 
@@ -375,9 +563,34 @@ wss.on("connection", async (ws, req) => {
         const categoryGuidelines = [];
 
         for (const intent of detectResult.intents) {
-          const behavior = getCategoryBehavior(intent.cat, playbook);
-          if (behavior === "guideline") {
-            const guide = getCategoryGuidelineText(intent.cat, playbook);
+          const categoryRow = dbCategories.find(c => c.category_code === intent.cat);
+          const behavior = categoryRow ? categoryRow.behavior : "ai";
+          
+          if (behavior === "exact_output") {
+            const exactText = categoryRow ? categoryRow.guideline_text : null;
+            if (exactText) {
+              console.log(`[EventDetector] Category Exact Output triggered for ${intent.cat}.`);
+              if (ws.readyState === ws.OPEN) {
+                ws.send(JSON.stringify({
+                  type: "ai_suggestion",
+                  data: { text: exactText, timestamp: Date.now(), isReflex: true }
+                }));
+              }
+              return; // Bypass LLM 2 and RAG
+            }
+          } else if (behavior === "exact_output_plus_ai") {
+            const exactText = categoryRow ? categoryRow.guideline_text : null;
+            if (exactText) {
+              console.log(`[EventDetector] Category Exact Output Plus AI triggered for ${intent.cat}.`);
+              if (ws.readyState === ws.OPEN) {
+                ws.send(JSON.stringify({
+                  type: "ai_suggestion",
+                  data: { text: exactText, timestamp: Date.now(), isReflex: true }
+                }));
+              }
+            }
+          } else if (behavior === "guideline") {
+            const guide = categoryRow ? categoryRow.guideline_text : null;
             if (guide) {
               categoryGuidelines.push(guide);
             }
@@ -529,9 +742,10 @@ wss.on("connection", async (ws, req) => {
 
         for (const res of allLookupResults) {
           for (const fact of res.local) {
-            if (!seenTexts.has(fact.text)) {
-              seenTexts.add(fact.text);
-              uniqueLocalFacts.push(fact.text);
+            const contextToUse = (fact.metadata && fact.metadata.parent_text) ? fact.metadata.parent_text : fact.text;
+            if (!seenTexts.has(contextToUse)) {
+              seenTexts.add(contextToUse);
+              uniqueLocalFacts.push(contextToUse);
             }
           }
           if (res.web) {

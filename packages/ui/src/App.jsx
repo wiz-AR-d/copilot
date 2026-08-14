@@ -942,35 +942,22 @@ export default function App() {
       // Connect tab (Customer) to Channel 1 (Right)
       displaySource.connect(merger, 0, 1);
 
-      // Create ScriptProcessorNode for raw Float32 samples extraction (2048 samples = 128ms latency)
-      const processor = audioContext.createScriptProcessor(2048, 2, 2);
+      // Create AudioWorkletNode for raw Float32 samples extraction
+      let processorUrl = '/audio-processor.js';
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getURL) {
+        processorUrl = chrome.runtime.getURL('audio-processor.js');
+      }
+      await audioContext.audioWorklet.addModule(processorUrl);
+
+      const processor = new AudioWorkletNode(audioContext, 'raw-audio-processor');
       processorNodeRef.current = processor;
 
       merger.connect(processor);
       processor.connect(audioContext.destination);
 
-      processor.onaudioprocess = (e) => {
+      processor.port.onmessage = (e) => {
         if (!isSendingRef.current || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
-
-        const left = e.inputBuffer.getChannelData(0);
-        const right = e.inputBuffer.getChannelData(1);
-        const length = left.length;
-
-        // Interleaved 16-bit Int16 PCM Conversion
-        const buffer = new ArrayBuffer(length * 2 * 2);
-        const view = new DataView(buffer);
-
-        for (let i = 0; i < length; i++) {
-          let sLeft = Math.max(-1, Math.min(1, left[i]));
-          let valLeft = sLeft < 0 ? sLeft * 0x8000 : sLeft * 0x7FFF;
-          view.setInt16(i * 4, valLeft, true);
-
-          let sRight = Math.max(-1, Math.min(1, right[i]));
-          let valRight = sRight < 0 ? sRight * 0x8000 : sRight * 0x7FFF;
-          view.setInt16(i * 4 + 2, valRight, true);
-        }
-
-        socketRef.current.send(buffer);
+        socketRef.current.send(e.data);
         setPacketCount(prev => prev + 1);
       };
 
@@ -1113,7 +1100,8 @@ export default function App() {
     }
     
     // Determine connection query params (Always Hardware Stereo Multichannel)
-    const wsUrl = `${protocol}//${host}?model=${model}&language=${language}&smart_format=${smartFormat}&interim_results=${interimResults}&diarize=false&multichannel=true&channels=2&playbook=${playbook}`;
+    const tokenParams = currentSession?.access_token ? `&token=${currentSession.access_token}` : '';
+    const wsUrl = `${protocol}//${host}?model=${model}&language=${language}&smart_format=${smartFormat}&interim_results=${interimResults}&diarize=false&multichannel=true&channels=2&playbook=${playbook}${tokenParams}`;
     
     const ws = new WebSocket(wsUrl);
     socketRef.current = ws;

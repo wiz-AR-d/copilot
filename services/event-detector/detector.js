@@ -12,14 +12,7 @@ env.allowLocalModels = false;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Dynamic playbooks and categories loaded from config files
-const PLAYBOOKS = JSON.parse(fs.readFileSync(path.join(__dirname, 'config', 'playbooks.json'), 'utf8'));
-const categoriesConfig = JSON.parse(fs.readFileSync(path.join(__dirname, 'config', 'categories.json'), 'utf8'));
-const KEYWORD_BYPASSES = JSON.parse(fs.readFileSync(path.join(__dirname, 'config', 'keyword_bypasses.json'), 'utf8'));
-
-export const CATEGORY_MAP = Object.fromEntries(
-  Object.entries(categoriesConfig).map(([key, val]) => [key, val.label])
-);
+// No static imports - configuration is injected dynamically from Supabase
 
 export const CORE_SALES_KEYWORDS = [
   "fee", "fees", "pricing", "cost", "payment", "isa", "income share", "installment", "installments",
@@ -39,7 +32,11 @@ const FILLER_WORDS = new Set([
 export class EventDetector extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.playbook = options.playbook || 'saas';
+    // Options now contain dynamic Supabase rows fetched by the server
+    this.playbook = options.playbook || { name: 'unknown', guidelines: '' };
+    this.categories = options.categories || [];
+    this.keywords = options.keywords || [];
+    
     this.contextWindowSize = options.contextWindowSize || 5;
     this.groqApiKey = options.groqApiKey || process.env.GROQ_API_KEY;
 
@@ -68,17 +65,15 @@ export class EventDetector extends EventEmitter {
     if (!text) return false;
     const lowerText = text.toLowerCase();
     
-    // Load custom playbooks bypasses dynamically
-    const playbookBypasses = KEYWORD_BYPASSES[this.playbook] || [];
+    // Load custom playbooks bypasses dynamically injected from Supabase
+    const playbookBypasses = this.keywords;
     const matchedBypassKeywords = new Set();
 
     for (const b of playbookBypasses) {
-      const kws = b.keywords || [b.keyword];
-      const matchingKeywords = kws.filter(kw => lowerText.includes(kw.toLowerCase()));
-      if (matchingKeywords.length > 0) {
-        for (const kw of matchingKeywords) {
-          matchedBypassKeywords.add(kw.toLowerCase());
-        }
+      // In DB schema, it's just 'keyword', but we split by comma if multiple were added, or just match exactly
+      const kw = b.keyword.toLowerCase();
+      if (lowerText.includes(kw)) {
+        matchedBypassKeywords.add(kw);
       }
     }
 
@@ -86,10 +81,7 @@ export class EventDetector extends EventEmitter {
     const activeCoreKeywords = CORE_SALES_KEYWORDS.filter(kw => !matchedBypassKeywords.has(kw.toLowerCase()));
 
     // Check custom bypass match
-    const hasCustomMatch = playbookBypasses.some(b => {
-      const kws = b.keywords || [b.keyword];
-      return kws.some(kw => lowerText.includes(kw.toLowerCase()));
-    });
+    const hasCustomMatch = playbookBypasses.some(b => lowerText.includes(b.keyword.toLowerCase()));
 
     // Check active core match
     const hasCoreMatch = activeCoreKeywords.some(kw => lowerText.includes(kw.toLowerCase()));
@@ -146,17 +138,15 @@ export class EventDetector extends EventEmitter {
 
   // Construct the system prompt for the 8B parameter model
   getSystemPrompt() {
-    const chosenPlaybook = PLAYBOOKS[this.playbook] || PLAYBOOKS.general;
-    
-    // Dynamically build the category schema list
-    const schemaLines = Object.entries(categoriesConfig)
-      .map(([key, value]) => `- ${key}: ${value.description}`)
+    // Dynamically build the category schema list from the DB rows
+    const schemaLines = this.categories
+      .map(c => `- ${c.category_code}: ${c.description || c.label || ''}`)
       .join('\n');
 
     return `You are a high-performance sales conversation router. Your task is to analyze the speaker's utterance (Rep or Customer) in a sales call and classify the underlying sales intent, objection, or proactive topic transition.
 
-Configured Playbook: "${chosenPlaybook.name}"
-Playbook Focus Guidelines: ${chosenPlaybook.guidelines}
+Configured Playbook: "${this.playbook.name}"
+Playbook Focus Guidelines: ${this.playbook.guidelines}
 
 Classification Schema ("cat" code):
 ${schemaLines}

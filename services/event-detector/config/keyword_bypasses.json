@@ -11,6 +11,20 @@
       "keywords": ["demo session", "free trial", "try it out"],
       "behavior": "guideline",
       "guidelineText": "Instruct the Rep to offer a free 14-day Sandbox trial account preloaded with mock GA4 and Shopify integration data."
+    },
+    {
+      "keywords": ["100% guarantee", "guaranteed job", "promise"],
+      "behavior": "exact_output",
+      "guidelineText": "WARNING: Never guarantee a job or outcome. Instruct the prospect that results depend entirely on their team's implementation."
+    },
+    {
+      "keywords": ["hubspot", "salesforce", "zoho"],
+      "behavior": "ai"
+    },
+    {
+      "keywords": ["architecture diagram", "how does it work", "technical stack"],
+      "behavior": "exact_output_plus_ai",
+      "guidelineText": "Displaying Architecture Diagram (https://example.com/diagram.png)"
     }
   ]
 }

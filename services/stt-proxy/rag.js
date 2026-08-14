@@ -1,3 +1,6 @@
+import dotenv from 'dotenv';
+dotenv.config();
+
 import { pipeline } from '@xenova/transformers';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import fs from 'fs';
@@ -57,6 +60,18 @@ if (qdrantUrl && qdrantUrl !== "placeholder") {
           }
         });
         console.log("✓ Collection 'playbooks' created successfully.");
+      }
+
+      // Ensure payload index exists on 'playbook' for filtered searches
+      try {
+        await client.createPayloadIndex('playbooks', {
+          field_name: 'playbook',
+          field_schema: 'keyword',
+          wait: true
+        });
+        console.log("✓ Payload index for 'playbook' ensured.");
+      } catch (idxErr) {
+        // Already exists or not strictly required
       }
     } catch (collErr) {
       console.warn("Failed to check or create collection. Running in Qdrant mode with caution:", collErr.message);
