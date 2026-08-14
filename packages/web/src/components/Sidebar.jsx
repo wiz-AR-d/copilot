@@ -33,7 +33,7 @@ const Sidebar = ({ user }) => {
         
         <NavLink to="/playbooks" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
           <BookOpen size={20} />
-          <span style={{ fontSize: '15px', fontWeight: '500' }}>Playbooks</span>
+          <span style={{ fontSize: '15px', fontWeight: '500' }}>Playbook Studio</span>
         </NavLink>
         
         <NavLink to="/roleplay" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>

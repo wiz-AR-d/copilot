@@ -32,6 +32,17 @@ const wss = new WebSocketServer({ server });
 
 const PORT = process.env.PORT || 3000;
 
+// Enable CORS for web dashboard requests
+app.use((req, res, next) => {
+  res.header("Access-Control-Allow-Origin", "*");
+  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(200);
+  }
+  next();
+});
+
 // Serve public directory
 app.use(express.static(path.join(__dirname, "public")));
 
@@ -98,39 +109,55 @@ app.post("/api/ingest/playbook", upload.single("file"), async (req, res) => {
        if (existingSteps && existingSteps.length > 0) startStep = existingSteps[0].step_order + 1;
     }
     
-    const checklistInserts = aiData.checklist_steps.map((step, idx) => ({
+    const checklistInserts = (aiData.checklist_steps || []).map((step, idx) => ({
       playbook_id: activePlaybookId,
       step_order: startStep + idx,
-      step_name: step,
-      description: null
+      title: step,
+      description: `Sales stage: ${step}`
     }));
     
-    if (checklistInserts.length > 0) await supabase.from('playbook_checklists').insert(checklistInserts);
+    if (checklistInserts.length > 0) {
+      const { error: chkErr } = await supabase.from('playbook_checklists').insert(checklistInserts);
+      if (chkErr) console.error('[API] Error inserting checklist steps:', chkErr);
+    }
 
-    // Insert categories
-    const categoryInserts = aiData.category_rules.map(rule => {
+    // Deduplicate and upsert categories
+    const categoryMap = new Map();
+    (aiData.category_rules || []).forEach(rule => {
        const catCode = rule.category_code === 'CUSTOM' ? (rule.custom_category_name ? rule.custom_category_name.toUpperCase().replace(/\s+/g, '_') : 'CUSTOM_RULE') : rule.category_code;
-       return {
-         playbook_id: activePlaybookId,
-         category_code: catCode,
-         behavior: 'guideline',
-         guideline_text: rule.guideline_text,
-         label: rule.category_code === 'CUSTOM' ? rule.custom_category_name : catCode,
-         description: rule.category_code === 'CUSTOM' ? rule.custom_category_description : null
-       };
+       if (categoryMap.has(catCode)) {
+         const existing = categoryMap.get(catCode);
+         existing.guideline_text += `\n• ${rule.guideline_text}`;
+       } else {
+         categoryMap.set(catCode, {
+           playbook_id: activePlaybookId,
+           category_code: catCode,
+           behavior: 'guideline',
+           guideline_text: rule.guideline_text,
+           label: rule.category_code === 'CUSTOM' ? rule.custom_category_name : catCode,
+           description: rule.category_code === 'CUSTOM' ? rule.custom_category_description : null
+         });
+       }
     });
     
-    if (categoryInserts.length > 0) await supabase.from('category_behaviors').insert(categoryInserts);
+    const categoryInserts = Array.from(categoryMap.values());
+    if (categoryInserts.length > 0) {
+      const { error: catErr } = await supabase.from('category_behaviors').upsert(categoryInserts, { onConflict: 'playbook_id, category_code' });
+      if (catErr) console.error('[API] Error upserting category behaviors:', catErr);
+    }
 
     // Insert keywords
-    const keywordInserts = aiData.keyword_bypasses.map(rule => ({
+    const keywordInserts = (aiData.keyword_bypasses || []).map(rule => ({
       playbook_id: activePlaybookId,
       keyword: rule.keyword,
-      behavior: 'guideline',
+      behavior: 'exact_output',
       guideline_text: rule.guideline_text
     }));
     
-    if (keywordInserts.length > 0) await supabase.from('keyword_bypasses').insert(keywordInserts);
+    if (keywordInserts.length > 0) {
+      const { error: kwErr } = await supabase.from('keyword_bypasses').insert(keywordInserts);
+      if (kwErr) console.error('[API] Error inserting keyword bypasses:', kwErr);
+    }
 
     return res.json({
       success: true,
@@ -179,6 +206,47 @@ app.post("/api/ingest/rag", upload.single("file"), async (req, res) => {
     });
   } catch (error) {
     console.error(`[API] RAG ingestion failed:`, error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// --- PREVIEW RULES API (For Staged Interactive Review) ---
+app.post("/api/ingest/preview-rules", upload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: "No file uploaded" });
+
+    console.log(`[API] Previewing Rules Extraction: ${req.file.originalname}`);
+    const text = await extractTextFromFile(req.file.buffer, req.file.mimetype, req.file.originalname);
+    
+    console.log(`[API] Extracting rules via Gemini for preview...`);
+    const aiData = await extractPlaybookRules(text);
+
+    return res.json({
+      success: true,
+      filename: req.file.originalname,
+      extracted_data: aiData
+    });
+  } catch (error) {
+    console.error(`[API] Preview rules extraction failed:`, error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// --- RAG SEARCH TESTING API ---
+app.post("/api/rag/query", express.json(), async (req, res) => {
+  try {
+    const { query, playbook } = req.body;
+    if (!query) return res.status(400).json({ error: "Query parameter required" });
+
+    console.log(`[API] Testing RAG Query: "${query}" (Playbook: ${playbook})`);
+    const results = await queryRAG(query, playbook || null, 3);
+    
+    return res.json({
+      success: true,
+      results: results || []
+    });
+  } catch (error) {
+    console.error(`[API] RAG query failed:`, error);
     return res.status(500).json({ error: error.message });
   }
 });

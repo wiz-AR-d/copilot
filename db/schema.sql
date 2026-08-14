@@ -48,10 +48,17 @@ ALTER TABLE playbook_checklists ENABLE ROW LEVEL SECURITY;
 ALTER TABLE category_behaviors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE keyword_bypasses ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Enable read access for authenticated users" ON playbooks FOR SELECT TO authenticated USING (true);
-CREATE POLICY "Enable read access for authenticated users" ON playbook_checklists FOR SELECT TO authenticated USING (true);
-CREATE POLICY "Enable read access for authenticated users" ON category_behaviors FOR SELECT TO authenticated USING (true);
-CREATE POLICY "Enable read access for authenticated users" ON keyword_bypasses FOR SELECT TO authenticated USING (true);
+-- Drop restrictive SELECT-only policies if they exist
+DROP POLICY IF EXISTS "Enable read access for authenticated users" ON playbooks;
+DROP POLICY IF EXISTS "Enable read access for authenticated users" ON playbook_checklists;
+DROP POLICY IF EXISTS "Enable read access for authenticated users" ON category_behaviors;
+DROP POLICY IF EXISTS "Enable read access for authenticated users" ON keyword_bypasses;
+
+-- Allow full CRUD access (SELECT, INSERT, UPDATE, DELETE) for anon & authenticated
+CREATE POLICY "Allow full access on playbooks" ON playbooks FOR ALL USING (true) WITH CHECK (true);
+CREATE POLICY "Allow full access on playbook_checklists" ON playbook_checklists FOR ALL USING (true) WITH CHECK (true);
+CREATE POLICY "Allow full access on category_behaviors" ON category_behaviors FOR ALL USING (true) WITH CHECK (true);
+CREATE POLICY "Allow full access on keyword_bypasses" ON keyword_bypasses FOR ALL USING (true) WITH CHECK (true);
 
 -- Insert Dummy Data to replicate our local JSON files
 INSERT INTO playbooks (id, name, guidelines) 
