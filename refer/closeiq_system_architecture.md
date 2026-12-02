@@ -1,107 +1,12 @@
 # CloseIQ: System & Deployment Architecture
 
-> **System Overview:** CloseIQ is a multi-tenant, real-time AI Sales Copilot distributed as a **Chrome Manifest V3 Side Panel Extension** backed by a cloud **WebSocket AI Gateway (`stt-proxy`)**, a **React Admin & Deal-Prep Portal**, **Supabase** (Auth + Postgres), **Qdrant Cloud** (multi-tenant Vector DB), and low-latency external AI providers (**Deepgram, Groq, Gemini, Tavily**).
+**CloseIQ** is a real-time AI Sales Copilot built as an active **Conversation Intelligence Layer**—not a transcription tool or post-call note-taker. Distributed as a **Chrome Manifest V3 Side Panel Extension** backed by a cloud **WebSocket AI Gateway (`stt-proxy`)**, a **React Admin & Deal-Prep Portal**, **Supabase Cloud**, **Qdrant Cloud**, and low-latency AI inference APIs (**Deepgram, Groq, Gemini, Tavily**), CloseIQ acts as a second brain for sales reps during live calls—surfacing direction-first objection handling, competitor battlecards, and deal-personalized cues in **under 350ms**.
 
 ---
 
-## 1. Architectural Pillars
+## 1. End-to-End Live Call Pipeline
 
-1. **Multi-Tenant Seller Isolation (`company_id`):** Every rep belongs to a single tenant organization (`companies` $\to$ `profiles`). Playbooks, checklists, overrides, and company fact sheets (`company_documents`) are strictly partitioned per `company_id` in Postgres and Qdrant Cloud.
-2. **Per-Customer Deal Personalization (`deal_id`):** Before a call, a rep selects or generates a **Target Prospect Dossier** (via URL research / Persona Generator JSON), indexing that specific customer company's tech stack, pain points, buyer persona, and predicted objections under `deal_id`. During the call, `stt-proxy` queries **Seller Knowledge** + **Prospect Dossier** in parallel so every live cue is tailored to *that* buyer.
-3. **Hardware Stereo Separation & Edge Filtering:** Microphone (`Channel 0`, Rep) and browser tab audio (`Channel 1`, Customer) are interleaved into 16kHz Int16 PCM—eliminating AI diarization errors. Local 0ms regex/keyword bypasses and a 20ms in-process `nli-deberta-v3-small` gatekeeper drop ~70%+ of filler/small talk before hitting cloud LLMs.
-4. **Direction-First HUD (<350ms End-to-End):** The Chrome Side Panel renders a 2-card chronological timeline with dynamic sub-topic badges and a single `(Say: "...")` cue, auto-checking bullets via an in-browser `all-MiniLM-L6-v2` WASM model.
-
----
-
-## 2. Use Case Diagram
-
-```mermaid
-flowchart LR
-    Rep(["Sales Rep"])
-    Mgr(["Sales Manager / Admin"])
-    Buyer(["Target Prospect / Customer"])
-
-    subgraph Platform["CloseIQ Cloud & Extension Platform"]
-        UC1["Sign In via Work Email & Sync Session"]
-        UC2["Manage Company Playbooks & Checklists"]
-        UC3["Upload Seller Docs to Qdrant RAG"]
-        UC4["Configure Category & Keyword Overrides"]
-        UC5["Create / Ingest Prospect Company Dossier"]
-        UC6["Select Playbook & Target Account"]
-        UC7["Conduct Live Call with Stereo HUD Cues"]
-        UC8["Auto-Track Checklist & Objection Resolution"]
-    end
-
-    Mgr --> UC1
-    Mgr --> UC2
-    Mgr --> UC3
-    Mgr --> UC4
-
-    Rep --> UC1
-    Rep --> UC5
-    Rep --> UC6
-    Rep --> UC7
-    Rep --> UC8
-    Buyer -.->|"Live Tab Audio"| UC7
-```
-
----
-
-## 3. Cloud Deployment Architecture
-
-CloseIQ separates lightweight browser/static UIs from stateful WebSocket/ML compute and managed cloud data stores:
-
-```mermaid
-flowchart TB
-    subgraph ClientEdge["Client Edge (Rep & Admin Browsers)"]
-        EXT["Chrome Extension MV3 (packages/ui)\nDistributed via Chrome Web Store\n• Stereo Audio Mixer + Tab Loopback\n• In-Browser WASM MiniLM Check-Off"]
-        WEB["Admin & Deal Portal (packages/web)\nHosted on Cloud Static Edge (Vercel / Cloudflare Pages)\n• Playbook Studio & Document Vault\n• Prospect Dossier / Persona Prep"]
-    end
-
-    subgraph AppTier["Real-Time Application Tier (Managed Cloud Node Host - Render / Railway / Cloud VM)"]
-        GW["stt-proxy Gateway (Node.js Express + WSS)\n• Supabase JWT Auth & Tenant Resolution\n• Deepgram Stream Orchestrator & VAD\n• In-Process ONNX: DeBERTa NLI, wav2vec2 SER, MiniLM"]
-    end
-
-    subgraph DataCloud["Managed Cloud Data & Vector Tier"]
-        SB["Supabase Cloud\n• Auth (Work-Email JWT + Session Sync)\n• Postgres: companies, profiles, playbooks,\n  company_documents, deals / prospect_dossiers"]
-        QD["Qdrant Cloud (Collection: playbooks)\n• Indexed by company_id + playbook + deal_id"]
-    end
-
-    subgraph AICloud["External Cloud AI & Search APIs"]
-        DG["Deepgram Nova-3\nStreaming Multichannel STT"]
-        GQ["Groq Cloud\nLlama 3.1 8B (LLM 1 + LLM 2)"]
-        GM["Google Gemini API\nPlaybook & Prospect Synthesis"]
-        TV["Tavily Search API\nLive Competitor Web Lookup"]
-    end
-
-    EXT <-->|"WSS (TLS): Int16 Stereo PCM + JWT + playbook + deal_id"| GW
-    WEB <-->|"HTTPS: Playbook / RAG / Prospect Ingestion"| GW
-    WEB <-->|"HTTPS: Auth & Playbook CRUD"| SB
-    EXT <-->|"HTTPS: Auth Sync & Checklist Fetch"| SB
-    GW <-->|"HTTPS: JWT Verify, Profile, Playbook & Deal Load"| SB
-    GW <-->|"REST API: Parallel Seller + Prospect Vector Search"| QD
-    GW <-->|"WSS: Live Multichannel Audio & Transcripts"| DG
-    GW <-->|"HTTPS: Intent Classification & Suggestion Gen"| GQ
-    GW <-->|"HTTPS: Document & Dossier Decomposition"| GM
-    GW <-->|"HTTPS: Real-Time Competitor Snippets"| TV
-```
-
-### Deployment Component Breakdown
-
-| Layer | Deployment Target | Responsibility & Key Config |
-| :--- | :--- | :--- |
-| **Chrome Extension (`packages/ui`)** | Chrome Web Store (Manifest V3 Side Panel) | Captures `tabCapture` + mic audio, connects via `wss://` with JWT, `playbook`, and `deal_id`; syncs auth token via `chrome.storage.local`. |
-| **Web Portal (`packages/web`)** | Vercel / Cloudflare Pages (`app.closeiq.in`) | Manager portal for playbook authoring, Dual-Pipeline ingestion (Checklists + RAG docs), and Prospect/Deal dossier creation. |
-| **Real-Time Gateway (`stt-proxy`)** | Persistent Cloud Node Host (e.g., Render / Railway / AWS ECS, 2–4 GB RAM) | Holds long-lived WebSocket connections and keeps local ONNX models (`DeBERTa`, `wav2vec2`, `MiniLM`) warm in memory for <20ms filtering. |
-| **Database & Auth** | Supabase Cloud (Managed Postgres + GoTrue) | Stores `companies`, `profiles`, `playbooks`, `company_documents`, `deals`, and RLS tenant policies. |
-| **Vector Store** | Qdrant Cloud | Single `playbooks` collection with keyword payload indexes on `company_id`, `playbook`, and `deal_id` for strict isolation. |
-| **AI & Search APIs** | Deepgram, Groq, Gemini, Tavily | Managed HTTPS/WSS APIs; zero training retention on customer call data. |
-
----
-
-## 4. End-to-End Live Call Pipeline
-
-This is the complete chronological execution path from physical browser audio capture through local gatekeepers, dual-LLM cognitive routing, parallel multi-tenant + prospect RAG retrieval, and semantic HUD updates:
+This is the complete chronological execution path from physical browser audio capture through local edge gatekeepers, dual-LLM cognitive routing, parallel playbook + account-dossier RAG retrieval, and semantic HUD updates:
 
 ```mermaid
 flowchart TD
@@ -178,7 +83,71 @@ flowchart TD
 
 ---
 
-## 5. Runtime Sequence Diagram (Live Call Turn)
+## 2. Core Design Philosophy & Capabilities
+
+| Principle | Architectural Implementation | Why It Matters |
+| :--- | :--- | :--- |
+| **Event-Driven, Not Chunk-Driven** | `TranscriptAggregator` resolves punctuation/1.5s VAD boundaries and passes finalized events through an `EventDetector` before any suggestion lane runs. | Prevents noisy flickering cards on partial speech fragments; only genuine buyer intents surface to the rep. |
+| **Zero-Bleed Stereo Diarization** | Browser `AudioContext` forces Rep Mic onto `Channel 0` and Customer Tab onto `Channel 1` into Deepgram `multichannel=true` (`diarize=false`). | 100% deterministic speaker attribution with zero AI diarization latency or cross-talk confusion. |
+| **Edge Cost & Latency Funnel** | 0ms filler/greeting/keyword checks + 20ms in-process `nli-deberta-v3-small` zero-shot filter drop ~70%+ of casual banter before calling Groq. | Keeps end-to-end response times under 350ms while reducing cloud LLM token spend by >10x. |
+| **Dual-Grounded Intelligence** | `stt-proxy` concurrently queries the org's **Playbook & Fact Vault** (`company_id`), the active **Target Account Dossier** (`deal_id`), and **Tavily live web search** for unindexed competitors. | Combines how *your* team sells with *that specific buyer's* stack, pain points, and live market intel. |
+| **Direction-First, Anti-Script HUD** | LLM 2 outputs concise tagged data bullets plus one natural `(Say: "...")` anchor; an in-browser `MiniLM` WASM model auto-checks bullets ($\ge 0.65$ cosine) as the rep speaks. | Preserves rep authenticity instead of turning them into a teleprompter, while auto-tracking call progress. |
+
+---
+
+## 3. Cloud Deployment Architecture
+
+CloseIQ separates lightweight browser/static UIs from stateful WebSocket/ML compute and managed cloud data stores:
+
+```mermaid
+flowchart TB
+    subgraph ClientEdge["Client Edge (Rep & Admin Browsers)"]
+        EXT["Chrome Extension MV3 (packages/ui)\nDistributed via Chrome Web Store\n• Stereo Audio Mixer + Tab Loopback\n• In-Browser WASM MiniLM Check-Off"]
+        WEB["Admin & Deal Portal (packages/web)\nHosted on Cloud Static Edge (Vercel / Cloudflare Pages)\n• Playbook Studio & Document Vault\n• Prospect Dossier / Persona Prep"]
+    end
+
+    subgraph AppTier["Real-Time Application Tier (Managed Cloud Node Host - Render / Railway / Cloud VM)"]
+        GW["stt-proxy Gateway (Node.js Express + WSS)\n• Supabase JWT Auth & Tenant Resolution\n• Deepgram Stream Orchestrator & VAD\n• In-Process ONNX: DeBERTa NLI, wav2vec2 SER, MiniLM"]
+    end
+
+    subgraph DataCloud["Managed Cloud Data & Vector Tier"]
+        SB["Supabase Cloud\n• Auth (Work-Email JWT + Session Sync)\n• Postgres: companies, profiles, playbooks,\n  company_documents, deals / prospect_dossiers"]
+        QD["Qdrant Cloud (Collection: playbooks)\n• Indexed by company_id + playbook + deal_id"]
+    end
+
+    subgraph AICloud["External Cloud AI & Search APIs"]
+        DG["Deepgram Nova-3\nStreaming Multichannel STT"]
+        GQ["Groq Cloud\nLlama 3.1 8B (LLM 1 + LLM 2)"]
+        GM["Google Gemini API\nPlaybook & Prospect Synthesis"]
+        TV["Tavily Search API\nLive Competitor Web Lookup"]
+    end
+
+    EXT <-->|"WSS (TLS): Int16 Stereo PCM + JWT + playbook + deal_id"| GW
+    WEB <-->|"HTTPS: Playbook / RAG / Prospect Ingestion"| GW
+    WEB <-->|"HTTPS: Auth & Playbook CRUD"| SB
+    EXT <-->|"HTTPS: Auth Sync & Checklist Fetch"| SB
+    GW <-->|"HTTPS: JWT Verify, Profile, Playbook & Deal Load"| SB
+    GW <-->|"REST API: Parallel Seller + Prospect Vector Search"| QD
+    GW <-->|"WSS: Live Multichannel Audio & Transcripts"| DG
+    GW <-->|"HTTPS: Intent Classification & Suggestion Gen"| GQ
+    GW <-->|"HTTPS: Document & Dossier Decomposition"| GM
+    GW <-->|"HTTPS: Real-Time Competitor Snippets"| TV
+```
+
+### Deployment Component Breakdown
+
+| Layer | Deployment Target | Responsibility & Key Config |
+| :--- | :--- | :--- |
+| **Chrome Extension (`packages/ui`)** | Chrome Web Store (Manifest V3 Side Panel) | Captures `tabCapture` + mic audio, connects via `wss://` with JWT, `playbook`, and `deal_id`; syncs auth token via `chrome.storage.local`. |
+| **Web Portal (`packages/web`)** | Vercel / Cloudflare Pages (`app.closeiq.in`) | Manager portal for playbook authoring, Dual-Pipeline ingestion (Checklists + RAG docs), and Prospect/Deal dossier creation. |
+| **Real-Time Gateway (`stt-proxy`)** | Persistent Cloud Node Host (Render / Railway / Cloud VM, 2–4 GB RAM) | Holds long-lived WebSocket connections and keeps local ONNX models (`DeBERTa`, `wav2vec2`, `MiniLM`) warm in memory for <20ms filtering. |
+| **Database & Auth** | Supabase Cloud (Managed Postgres + GoTrue) | Stores `companies`, `profiles`, `playbooks`, `company_documents`, `deals`, and RLS tenant policies. |
+| **Vector Store** | Qdrant Cloud | Single `playbooks` collection with keyword payload indexes on `company_id`, `playbook`, and `deal_id` for strict isolation. |
+| **AI & Search APIs** | Deepgram, Groq, Gemini, Tavily | Managed HTTPS/WSS APIs; zero training retention on customer call data. |
+
+---
+
+## 4. Runtime Sequence Diagram (Live Call Turn)
 
 ```mermaid
 sequenceDiagram
@@ -218,6 +187,40 @@ sequenceDiagram
     else Small Talk / Greeting / Covered by Past Card
         Proxy-->>Rep: Early Exit (no card) OR focus_card scroll-back
     end
+```
+
+---
+
+## 5. Use Case Diagram
+
+```mermaid
+flowchart LR
+    Rep(["Sales Rep"])
+    Mgr(["Sales Manager / Admin"])
+    Buyer(["Target Prospect / Customer"])
+
+    subgraph Platform["CloseIQ Cloud & Extension Platform"]
+        UC1["Sign In via Work Email & Sync Session"]
+        UC2["Manage Company Playbooks & Checklists"]
+        UC3["Upload Seller Docs to Qdrant RAG"]
+        UC4["Configure Category & Keyword Overrides"]
+        UC5["Create / Ingest Prospect Company Dossier"]
+        UC6["Select Playbook & Target Account"]
+        UC7["Conduct Live Call with Stereo HUD Cues"]
+        UC8["Auto-Track Checklist & Objection Resolution"]
+    end
+
+    Mgr --> UC1
+    Mgr --> UC2
+    Mgr --> UC3
+    Mgr --> UC4
+
+    Rep --> UC1
+    Rep --> UC5
+    Rep --> UC6
+    Rep --> UC7
+    Rep --> UC8
+    Buyer -.->|"Live Tab Audio"| UC7
 ```
 
 ---
